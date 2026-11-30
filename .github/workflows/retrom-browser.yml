@@ -21,6 +21,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.91.0
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install exact bindgen
         run: |
