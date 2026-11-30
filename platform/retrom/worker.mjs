@@ -3,6 +3,7 @@ import init, {WebEngine} from "../../build/retrom/pkg/yu_host_retrom.js";
 import {SaveStore} from "./save-store.mjs";
 
 let wasm, engine, canvas, ctx, store, state, data;
+let usesGpu = false, gpuContextLost = false, lastWidth = 0, lastHeight = 0;
 let stopped = false, paused = false, frames = 0, timer = 0;
 let activeDialogId = null;
 let lastPresentedSeq = -1;
@@ -49,6 +50,7 @@ globalThis.yurisSaveRemove = path => {
 
 async function captureScreenshot() {
   if (engine) {
+    engine.prepare_screenshot();
     const width = engine.screenshot_width();
     const height = engine.screenshot_height();
     const ptr = engine.screenshot_ptr();
@@ -64,6 +66,16 @@ async function captureScreenshot() {
 }
 
 function presentFrame() {
+  if (usesGpu) {
+    const width = engine.width();
+    const height = engine.height();
+    if (width && height && (width !== lastWidth || height !== lastHeight)) {
+      lastWidth = width;
+      lastHeight = height;
+      post({type: "size", width, height});
+    }
+    return;
+  }
   const seq = engine.frame_seq();
   if (seq === lastPresentedSeq) return;
   const width = engine.frame_width();
@@ -74,6 +86,8 @@ function presentFrame() {
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
+    lastWidth = width;
+    lastHeight = height;
     post({type: "size", width, height});
   }
   const buffer = wasm.memory.buffer;
@@ -86,7 +100,7 @@ function presentFrame() {
 }
 
 function scheduleNextFrame() {
-  if (stopped || paused) return;
+  if (stopped || paused || gpuContextLost) return;
   const now = performance.now();
   if (nextFrameDeadline <= 0) {
     nextFrameDeadline = now + FRAME_INTERVAL_MS;
@@ -119,9 +133,14 @@ function pollDialogs() {
 }
 
 function stepFrame(now) {
-  if (stopped || paused) return;
+  if (stopped || paused || gpuContextLost) return;
   try {
     const code = engine.step(now);
+    if (usesGpu && engine.is_gpu_context_lost()) {
+      gpuContextLost = true;
+      clearTimeout(timer);
+      return;
+    }
     presentFrame();
     frames += 1;
     pollDialogs();
@@ -151,18 +170,51 @@ async function start(message) {
   data = new Uint8Array(message.shared, 16);
   wasm = await init({module_or_path: message.wasmURL});
   store = new SaveStore(message.identity, message.restore);
+  canvas = message.canvas;
   engine = new WebEngine(
     message.files.map(file => [file.path, file.sizeBytes]),
     [...store.files],
     new Uint8Array(message.font),
     message.patchKind || "auto",
     message.sampleRate || 48000,
+    canvas,
   );
-  canvas = message.canvas;
-  canvas.width = engine.width();
-  canvas.height = engine.height();
-  ctx = canvas.getContext("2d", {alpha: false});
-  post({type: "size", width: canvas.width, height: canvas.height});
+  usesGpu = Boolean(engine.uses_gpu());
+  lastWidth = engine.width();
+  lastHeight = engine.height();
+  if (!usesGpu) {
+    canvas.width = lastWidth;
+    canvas.height = lastHeight;
+    ctx = canvas.getContext("2d", {alpha: false});
+    if (!ctx) {
+      throw new Error("YURIS_CANVAS_2D_UNAVAILABLE");
+    }
+  } else if (typeof canvas?.addEventListener === "function") {
+    canvas.addEventListener("webglcontextlost", event => {
+      event.preventDefault();
+      if (stopped || !engine) return;
+      gpuContextLost = true;
+      clearTimeout(timer);
+      engine.on_gpu_context_lost();
+    });
+    canvas.addEventListener("webglcontextrestored", () => {
+      if (stopped || !engine) return;
+      try {
+        if (engine.recover_gpu_context(canvas)) {
+          gpuContextLost = false;
+          if (!paused) {
+            nextFrameDeadline = performance.now();
+            stepFrame(nextFrameDeadline);
+          }
+        } else {
+          fail(new Error("YURIS_GPU_RESTORE_FAILED"));
+        }
+      } catch (error) {
+        fail(error);
+      }
+    });
+  }
+  post({type: "size", width: lastWidth, height: lastHeight});
 
   if (message.audioPort) {
     message.audioPort.onmessage = event => {
@@ -222,8 +274,10 @@ globalThis.onmessage = async event => {
         if (!stopped && paused) {
           paused = false;
           engine?.resume();
-          nextFrameDeadline = performance.now();
-          scheduleNextFrame();
+          if (!gpuContextLost) {
+            nextFrameDeadline = performance.now();
+            scheduleNextFrame();
+          }
         }
         break;
       case "export":

@@ -1,0 +1,84 @@
+name: Retrom browser
+on:
+  pull_request:
+    branches: [retrom/g21c5d1c24c4e]
+  push:
+    branches: [retrom/g21c5d1c24c4e]
+    tags: [retrom-core-g21c5d1c24c4e-r*]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24.15.0
+      - uses: dtolnay/rust-toolchain@1.91.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install exact bindgen
+        run: |
+          curl --fail --location --retry 3 https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/bindgen.tar.gz"
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $RUNNER_TEMP/bindgen.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/bindgen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - name: Test native crates and worker store
+        run: |
+          cargo clippy --locked --no-deps --target wasm32-unknown-unknown -p yu-host-retrom -- -D warnings
+          cargo test --locked -p yu-vfs -p yu-gfx -p yu-rt -p yu-backend-wgpu -p yu-host-retrom --lib -j4
+          cargo test --locked -p yu-gfx --test group -j4
+          cargo test --locked -p yu-rt --test fixture -j4
+          npm ci --prefix platform/retrom
+          npm test --prefix platform/retrom
+      - name: Build and verify immutable browser distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" = tag ]]; then
+            git branch retrom/g21c5d1c24c4e origin/retrom/g21c5d1c24c4e
+            raw_tag_ref="refs/retrom-release/$GITHUB_REF_NAME"
+            git fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME:$raw_tag_ref"
+            RETROM_RELEASE_TAG_REF="$raw_tag_ref" python3 tools/build_retrom_release.py "$RUNNER_TEMP/release" "$GITHUB_REF_NAME"
+          else
+            python3 tools/build_retrom_release.py "$RUNNER_TEMP/release" retrom-core-g21c5d1c24c4e-r1-rc.1 --check
+          fi
+          python3 tools/build_retrom_release.py "$RUNNER_TEMP/release" --verify
+      - name: Rebuild and compare every asset
+        run: |
+          .github/rpg-runtime/build-candidate.sh "$RUNNER_TEMP/repeat"
+          python3 - "$RUNNER_TEMP/release" "$RUNNER_TEMP/repeat" <<'PY'
+          import pathlib, sys
+          left, right = map(pathlib.Path, sys.argv[1:])
+          for path in left.iterdir():
+              if path.name != 'rpg-runtime-release.json':
+                  assert path.read_bytes() == (right / path.name).read_bytes(), path.name
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: retrom-browser
+          path: ${{ runner.temp }}/release/*
+  publish:
+    if: github.ref_type == 'tag'
+    needs: browser
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: retrom-browser
+          path: release-input
+      - name: Publish immutable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$GITHUB_REF_NAME" = *-rc.* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" release-input/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${flags[@]}"

@@ -1535,3 +1535,61 @@ fn glyph_chain_survives_inline_size_and_tmp_text_accumulation() {
         "原地 SIZE5 的目标尺寸必须并入候选绘制尺寸"
     );
 }
+
+#[test]
+fn invalidate_baked_replays_live_ops_and_prefetch_hints_drain_once() {
+    let table = table();
+    let mut gfx = state();
+    gfx.consume_events(&[
+        frame_start(1),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("BG")),
+                arg(&table, "CG", "FILE", s("cg/bg01")),
+                arg(&table, "CG", "E", i(1)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("BG")),
+                arg(&table, "CGACT", "MEIDO", i(1)),
+                arg(&table, "CGACT", "SET", i(128)),
+            ],
+        ),
+        frame_end(1),
+    ]);
+
+    let mut hints = Vec::new();
+    gfx.take_prefetch_hints(&mut hints);
+    assert_eq!(hints, vec![b"cg/bg01".to_vec()]);
+    hints.clear();
+    gfx.take_prefetch_hints(&mut hints);
+    assert!(hints.is_empty(), "prefetch hints must drain once");
+
+    let count_img_ops = |f: &yu_gfx::CompositorFrame| -> usize {
+        f.passes
+            .iter()
+            .flat_map(|p| p.ops.iter())
+            .filter(|op| matches!(op, yu_gfx::Op::Image(_)))
+            .count()
+    };
+    let f1 = gfx.frame();
+    assert!(count_img_ops(&f1) >= 1, "frame 1 emits live MEIDO op");
+    gfx.commit_baked(&[]);
+
+    gfx.consume_events(&[frame_start(2), frame_end(2)]);
+    let f2 = gfx.frame();
+    assert_eq!(count_img_ops(&f2), 0, "baked MEIDO op omitted on frame 2");
+
+    // Simulate GPU context loss + restore: invalidate_baked must cause frame 3 to replay it.
+    gfx.invalidate_baked();
+    let f3 = gfx.frame();
+    assert!(
+        count_img_ops(&f3) >= 1,
+        "invalidate_baked must replay live image ops onto recreated GPU context"
+    );
+}

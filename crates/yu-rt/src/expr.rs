@@ -788,8 +788,8 @@ impl<'a, A: VarAccess + ?Sized> Evaluator<'a, A> {
 
     /// Evaluate a [`SimpleAtom`]: returns `Ok(Ok(i64))` on fast integer hit, `Ok(Err(Value))` for non-Int.
     #[inline]
-    fn eval_atom_fast(&mut self, atom: SimpleAtom) -> Result<Result<i64, Value>, yu_log::Diag> {
-        match atom {
+    fn eval_atom_fast(&mut self, atom: &SimpleAtom) -> Result<Result<i64, Value>, yu_log::Diag> {
+        match *atom {
             SimpleAtom::Const(v) => Ok(Ok(v)),
             SimpleAtom::Var(var) => match self.access.read_scalar_int(var)? {
                 Some(v) => Ok(Ok(v)),
@@ -836,9 +836,9 @@ impl<'a, A: VarAccess + ?Sized> Evaluator<'a, A> {
     #[inline]
     fn eval_binop_fast(
         &mut self,
-        lhs: SimpleAtom,
+        lhs: &SimpleAtom,
         op: u8,
-        rhs: SimpleAtom,
+        rhs: &SimpleAtom,
     ) -> Result<Result<i64, Value>, yu_log::Diag> {
         let a = self.eval_atom_fast(lhs)?;
         let b = self.eval_atom_fast(rhs)?;
@@ -863,10 +863,10 @@ impl<'a, A: VarAccess + ?Sized> Evaluator<'a, A> {
     }
 
     #[inline]
-    fn eval_cond_fast(&mut self, cond: SimpleCond) -> Result<Result<i64, Value>, yu_log::Diag> {
+    fn eval_cond_fast(&mut self, cond: &SimpleCond) -> Result<Result<i64, Value>, yu_log::Diag> {
         match cond {
             SimpleCond::Atom(a) => self.eval_atom_fast(a),
-            SimpleCond::BinOp { lhs, op, rhs } => self.eval_binop_fast(lhs, op, rhs),
+            SimpleCond::BinOp { lhs, op, rhs } => self.eval_binop_fast(lhs, *op, rhs),
         }
     }
 
@@ -879,20 +879,20 @@ impl<'a, A: VarAccess + ?Sized> Evaluator<'a, A> {
         }
     }
 
-    /// Fast integer/value evaluation for [`SimpleExpr`] without boxing `Value::Int`.
+    /// Fast integer/value evaluation for [`SimpleExpr`] without boxing `Value::Int` or copying `SimpleExpr`.
     #[inline]
     pub fn eval_simple_raw(
         &mut self,
         expr: &SimpleExpr,
     ) -> Result<Result<i64, Value>, yu_log::Diag> {
-        match *expr {
+        match expr {
             SimpleExpr::Atom(a) => self.eval_atom_fast(a),
-            SimpleExpr::BinOp { lhs, op, rhs } => self.eval_binop_fast(lhs, op, rhs),
+            SimpleExpr::BinOp { lhs, op, rhs } => self.eval_binop_fast(lhs, *op, rhs),
             SimpleExpr::BinOp3 { a, op1, b, op2, c } => {
-                let ab = self.eval_binop_fast(a, op1, b)?;
+                let ab = self.eval_binop_fast(a, *op1, b)?;
                 let cv = self.eval_atom_fast(c)?;
                 if let (Ok(abi), Ok(ci)) = (&ab, &cv) {
-                    if let Some(res) = fold_int_pair(op2, *abi, *ci) {
+                    if let Some(res) = fold_int_pair(*op2, *abi, *ci) {
                         return Ok(Ok(res));
                     }
                 }
@@ -904,7 +904,7 @@ impl<'a, A: VarAccess + ?Sized> Evaluator<'a, A> {
                     Ok(i) => Value::Int(i),
                     Err(v) => v,
                 };
-                let out = binary(op2, &lhs_v, &rhs_v)?;
+                let out = binary(*op2, &lhs_v, &rhs_v)?;
                 Ok(match out {
                     Value::Int(i) => Ok(i),
                     other => Err(other),
@@ -915,7 +915,7 @@ impl<'a, A: VarAccess + ?Sized> Evaluator<'a, A> {
                 let a = self.eval_cond_fast(lhs)?;
                 let b = self.eval_cond_fast(rhs)?;
                 if let (Ok(ai), Ok(bi)) = (&a, &b) {
-                    let out = if op == 0x26 {
+                    let out = if *op == 0x26 {
                         i64::from((*ai != 0) && (*bi != 0))
                     } else {
                         i64::from((*ai != 0) || (*bi != 0))
@@ -930,7 +930,7 @@ impl<'a, A: VarAccess + ?Sized> Evaluator<'a, A> {
                     Ok(i) => Value::Int(i),
                     Err(v) => v,
                 };
-                let out = binary(op, &av, &bv)?;
+                let out = binary(*op, &av, &bv)?;
                 Ok(match out {
                     Value::Int(i) => Ok(i),
                     other => Err(other),

@@ -960,6 +960,26 @@ impl VariableStore {
         self.declare(r, ty, dims, init);
     }
 
+    /// Direct `@id` scalar integer reset (bypasses `VarSpace` and `DENSE_CAP` branching).
+    #[inline(always)]
+    pub fn reset_declared_scalar_int_at(&mut self, id: u16, init: i64) {
+        if let Some(Some(VarSlot {
+            storage: SlotData::ScalarInt(v),
+            ..
+        })) = self.dense[0].get_mut(usize::from(id))
+        {
+            *v = init;
+            self.generation = self.generation.wrapping_add(1);
+            return;
+        }
+        self.declare(
+            VarRef::new(VarSpace::At, id),
+            ElemType::Int,
+            &[],
+            &Value::Int(init),
+        );
+    }
+
     /// Fast scalar integer declaration/reset: direct inline `i64` store with zero allocation.
     #[inline(always)]
     pub fn reset_declared_scalar_int(&mut self, r: VarRef, init: i64) {
@@ -1207,6 +1227,75 @@ impl VariableStore {
             8 => cur ^ rhs,
             _ => unreachable!(),
         }
+    }
+
+    /// Direct `@id` scalar integer write/compound-assign (`=`, `+=`, `-=`, `*=`, `&=`, `|=`, `^=`).
+    /// Returns `true` on fast hit; `false` triggers fallback to `op_let`.
+    #[inline(always)]
+    pub fn write_scalar_int_at_fast(&mut self, id: u16, code: u8, rhs: i64) -> bool {
+        if !matches!(code, 0 | 1 | 2 | 3 | 6 | 7 | 8) {
+            return false;
+        }
+        if let Some(Some(VarSlot {
+            storage: SlotData::ScalarInt(cur),
+            ..
+        })) = self.dense[0].get_mut(usize::from(id))
+        {
+            *cur = Self::apply_int_op(*cur, code, rhs);
+            self.generation = self.generation.wrapping_add(1);
+            return true;
+        }
+        false
+    }
+
+    /// Direct `@id` 1D integer array write/compound-assign. Returns `true` on fast in-bounds hit.
+    #[inline(always)]
+    pub fn write_array1_int_at_fast(&mut self, id: u16, i0: i64, code: u8, rhs: i64) -> bool {
+        if !matches!(code, 0 | 1 | 2 | 3 | 6 | 7 | 8) {
+            return false;
+        }
+        let Ok(u0) = usize::try_from(i0) else {
+            return false;
+        };
+        if let Some(Some(slot)) = self.dense[0].get_mut(usize::from(id)) {
+            if let SlotData::Int(v) = &mut slot.storage {
+                if slot.dims.len() == 1 && u0 < slot.dims[0] {
+                    v[u0] = Self::apply_int_op(v[u0], code, rhs);
+                    self.generation = self.generation.wrapping_add(1);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Direct `@id` 2D integer array write/compound-assign. Returns `true` on fast in-bounds hit.
+    #[inline(always)]
+    pub fn write_array2_int_at_fast(
+        &mut self,
+        id: u16,
+        i0: i64,
+        i1: i64,
+        code: u8,
+        rhs: i64,
+    ) -> bool {
+        if !matches!(code, 0 | 1 | 2 | 3 | 6 | 7 | 8) {
+            return false;
+        }
+        let (Ok(u0), Ok(u1)) = (usize::try_from(i0), usize::try_from(i1)) else {
+            return false;
+        };
+        if let Some(Some(slot)) = self.dense[0].get_mut(usize::from(id)) {
+            if let SlotData::Int(v) = &mut slot.storage {
+                if slot.dims.len() == 2 && u0 < slot.dims[0] && u1 < slot.dims[1] {
+                    let flat = u0 * slot.dims[1] + u1;
+                    v[flat] = Self::apply_int_op(v[flat], code, rhs);
+                    self.generation = self.generation.wrapping_add(1);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Fast path for scalar integer `LET` (`=`, `+=`, `-=`, `*=`, `&=`, `|=`, `^=`).
@@ -1781,5 +1870,31 @@ mod tests {
         assert!(store.write_array_int_op(i_var, &[], 1, 3).unwrap());
         assert_eq!(store.scalar_int_at(100), Some(60));
         assert!(store.write_array_int_op(i_var, &[0], 0, 1).is_err());
+    }
+
+    #[test]
+    fn write_array_int_at_fast_rejects_oob_rank_mismatch_and_large_indices() {
+        let mut store = VariableStore::new();
+        let a1 = VarRef::new(VarSpace::At, 210);
+        let a2 = VarRef::new(VarSpace::At, 211);
+        store.declare(a1, ElemType::Int, &[4], &Value::Int(10));
+        store.declare(a2, ElemType::Int, &[2, 3], &Value::Int(20));
+
+        // Valid writes succeed.
+        assert!(store.write_array1_int_at_fast(210, 0, 1, 5));
+        assert_eq!(store.read_int(a1, &[0]).unwrap(), Some(15));
+        assert!(store.write_array2_int_at_fast(211, 1, 2, 0, 99));
+        assert_eq!(store.read_int(a2, &[1, 2]).unwrap(), Some(99));
+
+        // Negative, OOB, u32::MAX+1 (32-bit wasm truncation edge), i64::MAX, and rank mismatch must all fail without mutating slot 0.
+        for bad in [-1, 4, i64::from(u32::MAX) + 1, i64::MAX] {
+            assert!(!store.write_array1_int_at_fast(210, bad, 0, 777));
+            assert!(!store.write_array2_int_at_fast(211, bad, 0, 0, 777));
+            assert!(!store.write_array2_int_at_fast(211, 0, bad, 0, 777));
+        }
+        assert!(!store.write_array1_int_at_fast(211, 0, 0, 777)); // 2D array via 1D fast path
+        assert!(!store.write_array2_int_at_fast(210, 0, 0, 0, 777)); // 1D array via 2D fast path
+        assert_eq!(store.read_int(a1, &[0]).unwrap(), Some(15));
+        assert_eq!(store.read_int(a2, &[0, 0]).unwrap(), Some(20));
     }
 }

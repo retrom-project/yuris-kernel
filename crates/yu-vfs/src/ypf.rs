@@ -1192,6 +1192,35 @@ impl DataSource for YpfSource {
         }
     }
 
+    fn prefetch_after(&self, path: &LookupKey, count: usize) {
+        const MAX_PREFETCH_BYTES: usize = 2 * 1024 * 1024;
+        if count == 0 {
+            return;
+        }
+        let Some(hook) = self.prefetch_ranges.as_ref() else {
+            return;
+        };
+        let Some(idx) = self.entry_index(path) else {
+            return;
+        };
+        let mut ranges = Vec::with_capacity(count);
+        let mut budget = 0usize;
+        for entry in self.entries.iter().skip(idx + 1).take(count) {
+            let len = entry.compressed_size as usize;
+            if len == 0 {
+                continue;
+            }
+            if !ranges.is_empty() && budget.saturating_add(len) > MAX_PREFETCH_BYTES {
+                break;
+            }
+            ranges.push((self.base_offset + entry.data_offset, len));
+            budget = budget.saturating_add(len);
+        }
+        if !ranges.is_empty() {
+            hook(&ranges);
+        }
+    }
+
     fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
         let Some(idx) = self.entry_index(path) else {
             return Err(missing(path, self.source_name()));
@@ -2406,5 +2435,71 @@ mod tests {
         );
         assert_eq!(source.open(&key).unwrap(), raw);
         assert_eq!(source.open_range(&key, 10, 32).unwrap(), &raw[10..42]);
+    }
+
+    #[test]
+    fn ypf_prefetch_after_emits_following_entries_within_budget() {
+        use std::io::Cursor;
+        use std::sync::{Arc, Mutex};
+
+        let entries_spec: &[(&[u8], usize)] = &[
+            (b"vo/line01.ogg", 128),
+            (b"vo/line02.ogg", 256),
+            (b"vo/line03.ogg", 512),
+            (b"vo/line04.ogg", 1024),
+        ];
+        let mut entry_table = Vec::new();
+        let mut payloads = Vec::new();
+        let entry_total: usize = entries_spec
+            .iter()
+            .map(|(n, _)| 5 + n.len() + ENTRY_META_LEN)
+            .sum();
+        let data_start = HEADER_LEN + entry_total;
+        let mut cur_off = data_start as u64;
+        let mut expected_ranges = Vec::new();
+        for &(name, len) in entries_spec {
+            let inv_name: Vec<u8> = name.iter().map(|&b| !b).collect();
+            let len_enc = 0xFFu8.wrapping_sub(
+                NAME_LEN_TABLE_00
+                    .iter()
+                    .position(|&v| v as usize == name.len())
+                    .unwrap() as u8,
+            );
+            let payload = vec![0x42u8; len];
+            entry_table.extend_from_slice(&murmur2(name, 0).to_le_bytes());
+            entry_table.push(len_enc);
+            entry_table.extend_from_slice(&inv_name);
+            entry_table.push(4); // ogg
+            entry_table.push(0); // stored
+            entry_table.extend_from_slice(&(len as u32).to_le_bytes());
+            entry_table.extend_from_slice(&(len as u32).to_le_bytes());
+            entry_table.extend_from_slice(&cur_off.to_le_bytes());
+            entry_table.extend_from_slice(&murmur2(&payload, 0).to_le_bytes());
+            expected_ranges.push((cur_off, len));
+            payloads.extend_from_slice(&payload);
+            cur_off += len as u64;
+        }
+        let mut pack = Vec::new();
+        pack.extend_from_slice(&YPF_MAGIC);
+        pack.extend_from_slice(&495u32.to_le_bytes());
+        pack.extend_from_slice(&(entries_spec.len() as u32).to_le_bytes());
+        pack.extend_from_slice(&(data_start as u32).to_le_bytes());
+        pack.extend_from_slice(&[0u8; 16]);
+        pack.extend_from_slice(&entry_table);
+        pack.extend_from_slice(&payloads);
+        let total_len = pack.len() as u64;
+
+        let mut source =
+            YpfSource::open_reader("vo.ypf", Box::new(Cursor::new(pack)), total_len, Codec::Cp932)
+                .unwrap();
+        let seen: Arc<Mutex<Vec<(u64, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        source.set_prefetch_ranges(Box::new(move |ranges| {
+            seen_hook.lock().unwrap().extend_from_slice(ranges);
+        }));
+
+        let k1 = LookupKey::new(b"vo/line01.ogg", Codec::Cp932).unwrap();
+        source.prefetch_after(&k1, 2);
+        assert_eq!(*seen.lock().unwrap(), expected_ranges[1..3]);
     }
 }

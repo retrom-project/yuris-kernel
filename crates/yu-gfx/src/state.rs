@@ -608,6 +608,8 @@ pub struct GfxState {
     /// `CG[FILE]` 在命令时刻登记、等待宿主预热的资产 key(官方在 CG
     /// 处理体内同步装载纹理;gfx 不做 I/O,由引擎在同一 tick 末尾解码/上传)。
     preload_pending: BTreeSet<Vec<u8>>,
+    /// 命令时刻新登记的资产预取提示(供 VM 在 `CG` / `CGINFO` 期间尽早发并发范围预取)。
+    prefetch_hints: Vec<Vec<u8>>,
     /// 已经交给宿主预热的 key,避免每帧重复登记。
     preloaded: BTreeSet<Vec<u8>>,
     /// 已报告过“`CG` 无 FILE/RID 且层不存在”的层。
@@ -655,16 +657,15 @@ struct TextSurface {
 /// 图层树与日志都不变,因此不需要失效代次;跨帧不保留(任何命令都可能
 /// 改层/子层/日志)。
 #[derive(Default)]
-struct ProbeCache {
-    /// 已排序子表(`None` = 根);键含父层名(每次查找一次小克隆,
-    /// 换来免掉「收集 + 排序 + 全部子名克隆」)。
-    sorted: rustc_hash::FxHashMap<Option<LayerId>, std::rc::Rc<[LayerId]>>,
+struct ProbeCache<'a> {
+    /// 已排序子表(`None` = 根);借用 `&'a LayerId` 零克隆。
+    sorted: rustc_hash::FxHashMap<Option<&'a LayerId>, std::rc::Rc<[&'a LayerId]>>,
     /// 组可见性(显式栈 DFS 结果)。
-    visible: rustc_hash::FxHashMap<LayerId, bool>,
+    visible: rustc_hash::FxHashMap<&'a LayerId, bool>,
     /// `transition_mask_base` 的 `tid` 记忆(帧内只扫一次 image_log)。
-    mask_base: rustc_hash::FxHashMap<LayerId, Option<TextureRef>>,
+    mask_base: rustc_hash::FxHashMap<&'a LayerId, Option<TextureRef>>,
     /// `transition_mask_transform` 的 `tid` 记忆(帧内只扫一次 image_log)。
-    mask_transform: rustc_hash::FxHashMap<LayerId, MaskTransform>,
+    mask_transform: rustc_hash::FxHashMap<&'a LayerId, MaskTransform>,
 }
 
 /// `CGINFO[ONMOUSE/ONMOUSE2/ONMOUSE3]` 需要的像素采样面。
@@ -850,6 +851,7 @@ impl GfxState {
             snapshot_sources: BTreeMap::new(),
             snapshot_regions: BTreeMap::new(),
             preload_pending: BTreeSet::new(),
+            prefetch_hints: Vec::new(),
             preloaded: BTreeSet::new(),
             missing_cg_reported: BTreeSet::new(),
             pointer: (0, 0),
@@ -1630,13 +1632,13 @@ impl GfxState {
                 }
             }
         }
-        let snapshot_layers: rustc_hash::FxHashSet<LayerId> = if consumed_snapshots.is_empty() {
+        let snapshot_layers: rustc_hash::FxHashSet<&LayerId> = if consumed_snapshots.is_empty() {
             rustc_hash::FxHashSet::default()
         } else {
             consumed_snapshots
                 .iter()
                 .filter_map(|id| self.screen_snapshots.get(id))
-                .flat_map(|snap| snap.layer_ids.iter().cloned())
+                .flat_map(|snap| snap.layer_ids.iter())
                 .collect()
         };
         // 源快照在**帧末**已不可物化的 COPY2:不发射 pass,并把目标层在
@@ -1686,8 +1688,9 @@ impl GfxState {
         // 本帧**实际发射**的复制所读取的源层。只有它们(加上绘制树/过渡/
         // 遮罩/文本目标)的像素需要在本帧物化;已烘焙复制不再把源层永久
         // 算成读者 —— 否则隐藏菜单里每个槽位的加工链会逐帧重放。
-        let mut copy_reads: rustc_hash::FxHashSet<LayerId> = rustc_hash::FxHashSet::default();
+        let mut copy_reads: rustc_hash::FxHashSet<&LayerId> = rustc_hash::FxHashSet::default();
         let mut texture_ops: Vec<(u64, Op)> = Vec::new();
+        let mut extra_diags = false;
         for c in &self.copy_log {
             // `TEXCOPY`/`TEXSSCOPY` 是官方 PASTESPRITE/GETSS,不是本后端
             // 能执行的纹理 blit;只保留审计记录,不发射空快照 pass。
@@ -1713,6 +1716,7 @@ impl GfxState {
                         source
                     ),
                 ));
+                extra_diags = true;
                 continue;
             }
             // 复制的目标是**活层**时,通常只有它当前仍持有这条复制的快照
@@ -1756,50 +1760,24 @@ impl GfxState {
             // 被跳过或目标已改指的复制不进来(源层加工链无需逐帧重放)。
             match &c.source {
                 CopySource::Layer(id) | CopySource::Group(id) => {
-                    copy_reads.insert(id.clone());
+                    copy_reads.insert(id);
                 }
                 CopySource::Screen(_) => {}
             }
             texture_ops.push((c.seq, Op::Copy(c.clone())));
         }
-        // 图像加工的发射计划:已删临时层的加工链只在**本帧仍有未烘焙消费者**
-        // 时才重放。官方 `CGACT` 在命令时刻就把结果写进层表面,链的最终
-        // `MERGE2` 一旦烘焙进常驻层,临时层的中间像素就不再被任何东西读取。
-        // 旧实现只凭 `source_texture` 就让原地项永久重放:β4 演出1 每多一个
-        // 外字就多 3 条 `TX.GAIJI1/2/3` 的 MEIDO pass,`emitted` 随外字从
-        // 10 线性涨到 45(2026-11-02 真机 optrace),而对应 MERGE2 已烘焙。
-        //
-        // 反向扫描:先看消费者(序号更大)是否需要该源;被需要才置发射位,
-        // 并把自己的源继续往前传(链式依赖)。
-        // 复制源只来自**本帧发射**的复制(见上)。已烘焙复制不再把源层
-        // 永久算成读者;同帧被 `CGEND` 删除但 COPY 已读过像素的情况
-        // (`DIV-GFX-072 §1-8`)也由 `copy_reads` 覆盖 —— 发射判定看的是
-        // copy.id,与源层是否仍存在无关,后端按 `source_texture`/加工链重放。
-        let mut needed_sources: rustc_hash::FxHashSet<LayerId> = copy_reads.clone();
+        let mut needed_sources: rustc_hash::FxHashSet<&LayerId> = copy_reads.clone();
         // 文本投影只取一次(下面读者闭包与 `f.text_*` 共用)。
         let text_layout_now = self.text_layout_now();
         let text_draws_now = self.text_draws_now();
-        // ---- 本帧读者闭包 ----
-        //
-        // 只有“会被看到/被读到”的层像素需要本帧物化:
-        // - 绘制树(各可见窗口的图层集,组隐藏 ⇒ 子树不合成);
-        // - 本帧实际发射复制的源层;
-        // - 被读组(复制组源/图像组源/屏幕快照层)里的可见内容;
-        // - 过渡配对层 `TID`、遮罩层(绘制 op 的跨层读取);
-        // - 文本目标(文本合成读基面);
-        // - 当帧屏幕快照捕获过的层。
-        //
-        // 这里的集合驱动图像惰性门禁,并决定哪些层进入 `active_layers`
-        // 做逐层同步;组离屏 pass 仍按既有契约全树构建(隐藏组也保留,
-        // COPY/过渡可以读它的表面)。
-        let mut read_groups: rustc_hash::FxHashSet<LayerId> = rustc_hash::FxHashSet::default();
+        let mut read_groups: rustc_hash::FxHashSet<&LayerId> = rustc_hash::FxHashSet::default();
         for copy in &self.copy_log {
             if copy.status != OpStatus::Executable {
                 continue;
             }
             if let CopySource::Group(id) = &copy.source {
                 if self.nodes.get(id).is_some_and(|n| n.layer.is_group()) {
-                    read_groups.insert(id.clone());
+                    read_groups.insert(id);
                 }
             }
         }
@@ -1812,24 +1790,24 @@ impl GfxState {
                 .chain(op.source3.iter())
             {
                 if self.nodes.get(source).is_some_and(|n| n.layer.is_group()) {
-                    read_groups.insert(source.clone());
+                    read_groups.insert(source);
                 }
             }
         }
-        for id in &snapshot_layers {
+        for &id in &snapshot_layers {
             if self.nodes.get(id).is_some_and(|n| n.layer.is_group()) {
-                read_groups.insert(id.clone());
+                read_groups.insert(id);
             }
         }
         // 窗口图层集:主窗口缺省用 `main_layer_set`(与屏幕 pass 一致);
         // 子窗口可见时其图层集也参与合成。
-        let mut window_roots: Vec<LayerId> = Vec::new();
+        let mut window_roots: Vec<&LayerId> = Vec::new();
         if self.windows.get(&0).is_none_or(|w| w.visible) {
             let main = self
                 .windows
                 .get(&0)
-                .and_then(|w| w.layer_set.clone())
-                .unwrap_or_else(|| self.config.main_layer_set.clone());
+                .and_then(|w| w.layer_set.as_ref())
+                .unwrap_or(&self.config.main_layer_set);
             window_roots.push(main);
         }
         for (no, window) in &self.windows {
@@ -1837,46 +1815,43 @@ impl GfxState {
                 continue;
             }
             if let Some(set) = &window.layer_set {
-                window_roots.push(set.clone());
+                window_roots.push(set);
             }
         }
         let mut readers = self.collect_composited(&window_roots);
-        readers.extend(copy_reads.iter().cloned());
-        readers.extend(snapshot_layers.iter().cloned());
+        readers.extend(copy_reads.iter().copied());
+        readers.extend(snapshot_layers.iter().copied());
         for id in self.text_draws.keys() {
-            readers.insert(id.clone());
+            readers.insert(id);
         }
-        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.clone()) {
+        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.as_ref()) {
             readers.insert(target);
         }
-        {
-            let roots: Vec<LayerId> = read_groups.iter().cloned().collect();
+        if !read_groups.is_empty() {
+            let roots: Vec<&LayerId> = read_groups.iter().copied().collect();
             readers.extend(self.collect_composited(&roots));
         }
         // 配对层/遮罩是绘制 op 的跨层读取;被读组新增的可见子层继续展开。
         // 固定点迭代,链长通常 0–1 轮。
-        let mut queue: Vec<LayerId> = readers.iter().cloned().collect();
+        let mut queue: Vec<&LayerId> = readers.iter().copied().collect();
         while let Some(id) = queue.pop() {
-            let Some(node) = self.nodes.get(&id) else {
+            let Some(node) = self.nodes.get(id) else {
                 continue;
             };
-            let mut cross: Vec<LayerId> = Vec::new();
-            if let Some(tid) = node.layer.transition.as_ref().and_then(|t| t.tid.as_ref()) {
-                cross.push(tid.clone());
-            }
-            if let Some(mask) = &node.layer.mask {
-                cross.push(mask.clone());
-            }
-            for other in cross {
-                let is_group = self.nodes.get(&other).is_some_and(|n| n.layer.is_group());
-                if readers.insert(other.clone()) {
-                    queue.push(other.clone());
+            let cross = [
+                node.layer.transition.as_ref().and_then(|t| t.tid.as_ref()),
+                node.layer.mask.as_ref(),
+            ];
+            for other in cross.into_iter().flatten() {
+                let is_group = self.nodes.get(other).is_some_and(|n| n.layer.is_group());
+                if readers.insert(other) {
+                    queue.push(other);
                 }
-                if is_group && read_groups.insert(other.clone()) {
+                if is_group && read_groups.insert(other) {
                     let more = self.collect_composited(std::slice::from_ref(&other));
-                    for id in more {
-                        if readers.insert(id.clone()) {
-                            queue.push(id);
+                    for mid in more {
+                        if readers.insert(mid) {
+                            queue.push(mid);
                         }
                     }
                 }
@@ -1917,35 +1892,18 @@ impl GfxState {
             {
                 continue;
             }
-            // 惰性物化:只有本帧真正会被看到/读到的目标层才发射加工链。
-            // 隐藏组的子层按**有效可见性**排除(不是只看自身 E 位);变可见
-            // 或被复制/过渡/遮罩/文本读取时按命令序补放,像素与官方立即
-            // 执行一致(日志未删、烘焙前缀未提交)。
             let target_live = snapshot_layers.contains(target)
                 || readers.contains(target)
                 || needed_sources.contains(target);
             let replayable = self.nodes.contains_key(&i.source) || i.source_texture.is_some();
-            // 目标已删时,命令时刻记录的目标基面(纹理 + fill + 显式尺寸)
-            // 仍能重建“下层”。官方 `CGACT` 在命令体内已完成像素运算,
-            // 同帧稍后的 `CGEND` 不撤销结果;不能因目标层消失就丢掉整条
-            // 加工(否则 `RECTPAINT3 → MERGE → COPY2 → CGEND` 的 CG 预览
-            // 会退化成 1×1 白底)。
-            //
-            // **目标仍存活时不使用 target_base**:缩略图/hover 层会被
-            // `CG[FILE]` 逐张复用,历史加工必须作用在当前活层像素上;
-            // 用命令时刻旧基面会把上一张图写回来。
-            // TODO(refactor-trigger): 若同类“命令时刻 vs 回放”bug 再次出现
-            // （白屏 / 上一张图 / 旧 override），不要继续加特判；先读
-            // docs/tasks/silent-gaps/task-04-layer-epoch-refactor.md，
-            // 评估 LayerEpoch 第一阶段重构。
             let base_ok = target_live
                 || i.target_base.is_some()
                 || (target == &i.source && i.source_texture.is_some());
             if replayable && base_ok && (target_live || needed_sources.contains(target)) {
                 emit_flags[idx] = true;
-                needed_sources.insert(i.source.clone());
+                needed_sources.insert(&i.source);
                 if let Some(source2) = &i.source2 {
-                    needed_sources.insert(source2.clone());
+                    needed_sources.insert(source2);
                 }
             }
         }
@@ -2072,28 +2030,16 @@ impl GfxState {
         self.build_group_passes(&mut passes, &mut emitted_groups, &produced, &mut probe);
 
         // 3. 屏幕 pass(最后)。
-        //
-        // 手册 window/window.html:NO=0 是主窗口,CGID 指定其显示的图层组;
-        // 1..3 是子窗口。gfx 只把**主窗口图层组**合成到屏幕;其余根组仍产出
-        // 离屏 pass,交给后续 window/host 会话组合。
         let mut screen_ops = Vec::new();
         if self.windows.get(&0).is_none_or(|w| w.visible) {
             let main = self
                 .windows
                 .get(&0)
-                .and_then(|w| w.layer_set.clone())
-                .unwrap_or_else(|| self.config.main_layer_set.clone());
-            // 显式主组缺失时不做“合成所有顶层”的猜测(D15)。
-            //
-            // 主组**直绘**(DIV-GFX-008/041,Confirmed):引擎主窗口没有离屏
-            // RT,组的合成结果直接写后缓冲;组的 `A` 不会作为整幅 alpha 再乘
-            // 一次。若先合成到 RT 再按 RT alpha 贴回,淡入淡出类效果会被
-            // 额外压暗(实测 CGS100 淡出 100→77,EVID-J3-07)。
-            // 主组是图层组 → 子层直绘;主组被显式指定为单个图像层 →
-            // 直接画该层(手册 `WINDOW[CGID]` 允许指定任意图层)。
-            if self.nodes.get(&main).is_some_and(|n| n.layer.is_group()) {
+                .and_then(|w| w.layer_set.as_ref())
+                .unwrap_or(&self.config.main_layer_set);
+            if self.nodes.get(main).is_some_and(|n| n.layer.is_group()) {
                 self.emit_children_ops(
-                    &main,
+                    main,
                     &mut screen_ops,
                     &emitted_groups,
                     &produced,
@@ -2101,7 +2047,7 @@ impl GfxState {
                 );
             } else {
                 self.emit_node_ops(
-                    &main,
+                    main,
                     &mut screen_ops,
                     &emitted_groups,
                     &produced,
@@ -2117,15 +2063,10 @@ impl GfxState {
 
         f.passes = passes;
         // ---- 本帧活跃层(后端逐层规划/同步范围) ----
-        //
-        // 覆盖所有 pass/复制/图像/文本引用到的层与它们的祖先;`f.layers` 仍是
-        // 完整状态表,后端只对 active 建索引并跑逐层 `base_token`/`sync_base`,
-        // 常驻但不可见的 UI 缓存层因此不再每帧付 O(层数) 成本,其表面与
-        // 烘焙前缀也仍由完整表保活。
-        let mut active_ids = readers;
+        let mut active_ids: rustc_hash::FxHashSet<&LayerId> = readers;
         for pass in &f.passes {
             if let PassTarget::Offscreen(id) = &pass.target {
-                active_ids.insert(id.clone());
+                active_ids.insert(id);
             }
             for op in &pass.ops {
                 Self::for_each_op_layer(op, |id| {
@@ -2134,19 +2075,19 @@ impl GfxState {
             }
         }
         for draw in text_draws_now.iter() {
-            active_ids.insert(draw.target.clone());
+            active_ids.insert(&draw.target);
         }
-        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.clone()) {
+        if let Some(target) = text_layout_now.as_ref().and_then(|l| l.target.as_ref()) {
             active_ids.insert(target);
         }
-        active_ids.insert(self.current_text.clone());
+        active_ids.insert(&self.current_text);
         // 祖先链:后端按层索引取组尺寸/变换时需要整条父链在表内。
-        let mut pending: Vec<LayerId> = active_ids.iter().cloned().collect();
+        let mut pending: Vec<&LayerId> = active_ids.iter().copied().collect();
         while let Some(id) = pending.pop() {
-            let Some(parent) = self.nodes.get(&id).and_then(|n| n.parent.clone()) else {
+            let Some(parent) = self.nodes.get(id).and_then(|n| n.parent.as_ref()) else {
                 continue;
             };
-            if active_ids.insert(parent.clone()) {
+            if active_ids.insert(parent) {
                 pending.push(parent);
             }
         }
@@ -2168,8 +2109,6 @@ impl GfxState {
             .values()
             .map(|n| {
                 let mut layer = Arc::clone(&n.layer);
-                // 被跳过的 COPY2:目标层仍持有那条不可物化的快照 ⇒ 投影里
-                // 回退到覆写前纹理,让过渡的 `from`/后续绘制仍有上一姿态。
                 if let Some((skip_id, prev)) = copy_overrides.get(&n.layer.id) {
                     if matches!(&n.layer.texture, TextureRef::Snapshot(x) if x == skip_id) {
                         Arc::make_mut(&mut layer).texture = prev.clone();
@@ -2178,8 +2117,6 @@ impl GfxState {
                 layer
             })
             .collect::<Vec<_>>();
-        // 比较期不分配:直接比较借用字段。`seq` 全局唯一 ⇒ 键全序,
-        // 不稳定排序与稳定排序结果逐位相同。
         f.layers
             .sort_unstable_by(|a, b| (a.z, a.seq, &a.id).cmp(&(b.z, b.seq, &b.id)));
         f.active_layers = Some(
@@ -2208,18 +2145,24 @@ impl GfxState {
         f.text_layout = text_layout_now;
         f.text_draws = text_draws_now;
         f.text_revisions = self.text_revisions_now();
-        // 诊断按代次复用已排序投影;只有追加文本图像诊断后才需要再排一次。
+        // 诊断按代次复用已排序投影;只有追加本帧额外诊断后才需要再排一次。
         {
             let mut cache = self.diags_cache.borrow_mut();
             if cache.as_ref().is_none_or(|(rev, _)| *rev != self.diags_rev) {
-                let view: Vec<error::FrameDiag> = self.diags.values().cloned().collect();
+                let mut view: Vec<error::FrameDiag> = self.diags.values().cloned().collect();
+                view.sort_by(|a, b| {
+                    (&a.code, &a.command, &a.detail).cmp(&(&b.code, &b.command, &b.detail))
+                });
                 *cache = Some((self.diags_rev, view));
             }
-            f.diagnostics
-                .clone_from(&cache.as_ref().expect("诊断投影缓存已在上方按代次填充").1);
+            let cached = &cache.as_ref().expect("诊断投影缓存已在上方按代次填充").1;
+            if extra_diags {
+                f.diagnostics.extend_from_slice(cached);
+            } else {
+                f.diagnostics.clone_from(cached);
+            }
         }
-        // 方案 E 诊断:文本层在**本帧**携带多少条图像字形。用于区分
-        // “被清掉/没进列表”和“进了列表但合成未画”。
+        // 方案 E 诊断:文本层在**本帧**携带多少条图像字形。
         for (id, texts) in &self.text_draws {
             let images = texts
                 .draws
@@ -2238,13 +2181,14 @@ impl GfxState {
                         texts.draws.len()
                     ),
                 ));
+                extra_diags = true;
             }
         }
-        // `CompositorFrame.diagnostics` 的稳定顺序约定:按
-        // `(code, command, detail)` 排序,追加项不能破坏 golden。
-        f.diagnostics.sort_by(|a, b| {
-            (&a.code, &a.command, &a.detail).cmp(&(&b.code, &b.command, &b.detail))
-        });
+        if extra_diags {
+            f.diagnostics.sort_by(|a, b| {
+                (&a.code, &a.command, &a.detail).cmp(&(&b.code, &b.command, &b.detail))
+            });
+        }
         f.screen_snapshots = self.screen_snapshots.clone();
         // 下一帧主窗口截屏的对照基准 = 本帧最终画面契约。
         self.last_screen_key.set(Some(Self::screen_contract_key(
@@ -2350,6 +2294,17 @@ impl GfxState {
         self.pending_copies.borrow_mut().clear();
     }
 
+    /// 清除全部已烘焙的 GPU 层表面与复制记录(GPU 上下文丢失重建后使用)。
+    ///
+    /// 重建后的 GPU 渲染器不再持有旧纹理表面;清掉 `baked_images`/`baked_copies`
+    /// 使下一帧 `frame()` 重新发射全部存活层的图像加工与复制命令,无损恢复画面。
+    pub fn invalidate_baked(&self) {
+        self.baked_images.borrow_mut().clear();
+        self.baked_copies.borrow_mut().clear();
+        self.pending_baked.borrow_mut().clear();
+        self.pending_copies.borrow_mut().clear();
+    }
+
     /// 自动文本层的排版:只接受 `_TEXT_FLAG` 一手证据;缺失 ⇒ 不产出。
     ///
     /// 引擎只有一个全局文本状态(`[0x801800]`)和一个当前层
@@ -2436,11 +2391,11 @@ impl GfxState {
             let main = self
                 .windows
                 .get(&0)
-                .and_then(|w| w.layer_set.clone())
-                .unwrap_or_else(|| self.config.main_layer_set.clone());
-            if self.nodes.get(&main).is_some_and(|n| n.layer.is_group()) {
+                .and_then(|w| w.layer_set.as_ref())
+                .unwrap_or(&self.config.main_layer_set);
+            if self.nodes.get(main).is_some_and(|n| n.layer.is_group()) {
                 self.emit_children_ops(
-                    &main,
+                    main,
                     &mut screen_ops,
                     &emitted_groups,
                     &produced,
@@ -2448,7 +2403,7 @@ impl GfxState {
                 );
             } else {
                 self.emit_node_ops(
-                    &main,
+                    main,
                     &mut screen_ops,
                     &emitted_groups,
                     &produced,
@@ -2522,7 +2477,7 @@ impl GfxState {
             }
             for op in &pass.ops {
                 Self::for_each_op_layer(op, |id| {
-                    layer_ids.insert(id);
+                    layer_ids.insert(id.clone());
                 });
             }
         }
@@ -4395,6 +4350,7 @@ impl GfxState {
             if !key.is_empty() && !self.preloaded.contains(key) {
                 self.preloaded.insert(key.clone());
                 self.preload_pending.insert(key.clone());
+                self.prefetch_hints.push(key.clone());
             }
         }
 
@@ -7441,9 +7397,17 @@ impl GfxState {
 
     /// 取走本 tick 新登记的 `CG[FILE]` 资产 key(引擎在 tick 末尾预热)。
     pub fn take_preloads(&mut self) -> Vec<Vec<u8>> {
+        self.prefetch_hints.clear();
         std::mem::take(&mut self.preload_pending)
             .into_iter()
             .collect()
+    }
+
+    /// 取走命令时刻新增的 `CG[FILE]` 预取提示(供 VM 尽早发并发范围预取)。
+    pub fn take_prefetch_hints(&mut self, out: &mut Vec<Vec<u8>>) {
+        if !self.prefetch_hints.is_empty() {
+            out.append(&mut self.prefetch_hints);
+        }
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -7907,50 +7871,48 @@ impl GfxState {
         self.snapshot_regions.retain(|id, _| live.contains(id));
     }
 
-    fn sorted_children(
-        &self,
-        parent: Option<&LayerId>,
-        cache: &mut ProbeCache,
-    ) -> std::rc::Rc<[LayerId]> {
-        let key = parent.cloned();
-        if let Some(hit) = cache.sorted.get(&key) {
+    fn sorted_children<'a>(
+        &'a self,
+        parent: Option<&'a LayerId>,
+        cache: &mut ProbeCache<'a>,
+    ) -> std::rc::Rc<[&'a LayerId]> {
+        if let Some(hit) = cache.sorted.get(&parent) {
             return std::rc::Rc::clone(hit);
         }
-        let ids: Vec<LayerId> = if let Some(parent) = parent {
+        let mut keyed: Vec<(i64, u64, &'a LayerId)> = if let Some(parent) = parent {
             self.nodes
                 .get(parent)
-                .map(|n| n.children.iter().cloned().collect())
+                .map(|n| {
+                    n.children
+                        .iter()
+                        .filter_map(|id| {
+                            let layer = &self.nodes.get(id)?.layer;
+                            Some((layer.z, layer.seq, id))
+                        })
+                        .collect()
+                })
                 .unwrap_or_default()
         } else {
             self.nodes
                 .values()
                 .filter(|n| n.parent.is_none())
-                .map(|n| n.layer.id.clone())
+                .map(|n| (n.layer.z, n.layer.seq, &n.layer.id))
                 .collect()
         };
-        // 预先取 (z,seq,id) 键,排序比较期不再查 BTreeMap / 分配。
-        let mut keyed: Vec<(i64, u64, LayerId)> = ids
-            .into_iter()
-            .map(|id| {
-                let layer = &self.nodes[&id].layer;
-                (layer.z, layer.seq, id)
-            })
-            .collect();
-        // `seq` 全局唯一 ⇒ 键全序,不稳定排序结果相同(发射顺序不变)。
         keyed.sort_unstable();
-        let sorted: std::rc::Rc<[LayerId]> =
+        let sorted: std::rc::Rc<[&'a LayerId]> =
             keyed.into_iter().map(|(_, _, id)| id).collect::<Vec<_>>().into();
-        cache.sorted.insert(key, std::rc::Rc::clone(&sorted));
+        cache.sorted.insert(parent, std::rc::Rc::clone(&sorted));
         sorted
     }
 
     /// 组是否有可见内容(显式栈;深树不递归)。帧投影内按组缓存结果。
-    fn group_has_visible_content(&self, id: &LayerId, cache: &mut ProbeCache) -> bool {
+    fn group_has_visible_content<'a>(&'a self, id: &'a LayerId, cache: &mut ProbeCache<'a>) -> bool {
         if let Some(hit) = cache.visible.get(id) {
             return *hit;
         }
         let result = self.group_has_visible_content_uncached(id);
-        cache.visible.insert(id.clone(), result);
+        cache.visible.insert(id, result);
         result
     }
 
@@ -7958,26 +7920,24 @@ impl GfxState {
         let Some(node) = self.nodes.get(id) else {
             return false;
         };
-        let mut stack: Vec<LayerId> = node.children.iter().cloned().collect();
-        let mut seen = BTreeSet::new();
+        let mut stack: Vec<&LayerId> = node.children.iter().collect();
+        let mut seen: rustc_hash::FxHashSet<&LayerId> = rustc_hash::FxHashSet::default();
         while let Some(c) = stack.pop() {
-            if !seen.insert(c.clone()) {
+            if !seen.insert(c) {
                 continue;
             }
-            let Some(n) = self.nodes.get(&c) else {
+            let Some(n) = self.nodes.get(c) else {
                 continue;
             };
             if n.layer.is_group() {
-                // 组内容不直接进父目标;E=0 的组不合成,跳过其子树。
                 if n.layer.visible {
-                    stack.extend(n.children.iter().cloned());
+                    stack.extend(n.children.iter());
                 }
             } else {
                 if n.layer.visible && !matches!(n.layer.texture, TextureRef::None) {
                     return true;
                 }
-                // 引擎先递归子层再判本层 E:隐藏图像层的子层仍可能可见。
-                stack.extend(n.children.iter().cloned());
+                stack.extend(n.children.iter());
             }
         }
         false
@@ -7985,28 +7945,22 @@ impl GfxState {
 
     /// 所有组离屏 pass,后序(子组先于父组)。显式栈遍历全树,包括
     /// 挂在图像层下面的组。
-    ///
-    /// `produced` 由调用方算一次传进来:[`Self::surface_producers`] 要全量扫
-    /// `image_log`(上限 16384)与 `copy_log`,而组可以有数百个 —— 逐组重算
-    /// 会退化成本帧 `组数 × 日志长度`(ERIS 菜单 282 组 ≈ 每帧数百万次迭代,
-    /// 实测 render 尖峰 8–14ms)。`frame()` 期间日志不变,提到循环外语义等价。
-    fn build_group_passes(
-        &self,
+    fn build_group_passes<'a>(
+        &'a self,
         out: &mut Vec<Pass>,
-        emitted: &mut rustc_hash::FxHashSet<LayerId>,
-        produced: &rustc_hash::FxHashSet<LayerId>,
-        cache: &mut ProbeCache,
+        emitted: &mut rustc_hash::FxHashSet<&'a LayerId>,
+        produced: &rustc_hash::FxHashSet<&'a LayerId>,
+        cache: &mut ProbeCache<'a>,
     ) {
-        // 后序:进入节点时先压“展开”标记,再压子节点;展开时记录组。
-        let mut order: Vec<LayerId> = Vec::new();
-        let mut stack: Vec<(LayerId, bool)> = self
+        let mut order: Vec<&'a LayerId> = Vec::new();
+        let mut stack: Vec<(&'a LayerId, bool)> = self
             .sorted_children(None, cache)
             .iter()
             .rev()
-            .map(|id| (id.clone(), false))
+            .map(|&id| (id, false))
             .collect();
         while let Some((id, expanded)) = stack.pop() {
-            let Some(node) = self.nodes.get(&id) else {
+            let Some(node) = self.nodes.get(id) else {
                 continue;
             };
             if expanded {
@@ -8016,40 +7970,33 @@ impl GfxState {
                 continue;
             }
             if node.layer.is_group() {
-                stack.push((id.clone(), true));
+                stack.push((id, true));
             }
-            // 叶子层没有子表:跳过 `sorted_children`(每次一次小分配 +
-            // 排序 + 缓存插入)。常驻 UI 树里绝大多数是叶子,这一条能把
-            // 全树遍历的固定成本降回接近可见层规模。
             if node.children.is_empty() {
                 continue;
             }
-            for child in self.sorted_children(Some(&id), cache).iter().rev() {
-                stack.push((child.clone(), false));
+            for &child in self.sorted_children(Some(id), cache).iter().rev() {
+                stack.push((child, false));
             }
         }
 
-        // 主窗口组**直绘**到后缓冲(DIV-GFX-008/041),不再产出离屏 pass:
-        // 否则子层会被画两遍(先组 RT、再屏幕),报告计数与像素都不对。
         let main = self
             .windows
             .get(&0)
-            .and_then(|w| w.layer_set.clone())
-            .unwrap_or_else(|| self.config.main_layer_set.clone());
+            .and_then(|w| w.layer_set.as_ref())
+            .unwrap_or(&self.config.main_layer_set);
         for id in order {
             if id == main {
                 continue;
             }
             let mut ops = Vec::new();
-            self.emit_children_ops(&id, &mut ops, emitted, produced, cache);
+            self.emit_children_ops(id, &mut ops, emitted, produced, cache);
             if ops.is_empty() {
                 continue;
             }
             out.push(Pass {
                 target: PassTarget::Offscreen(id.clone()),
                 ops,
-                // TODO(DIV-GFX-008):引擎非调试路径的组 RT 清屏/尺寸未取证;
-                // 当前按透明黑 + 视口由后端收紧。
                 clear: Some(Clear::explicit([0, 0, 0, 0])),
             });
             emitted.insert(id);
@@ -8058,13 +8005,13 @@ impl GfxState {
 
     /// 把一个子节点写进当前目标:组 → 已生成的离屏纹理;
     /// 图像 → 自身子树(引擎先递归子层,再画本层)。
-    fn emit_node_ops(
-        &self,
-        id: &LayerId,
+    fn emit_node_ops<'a>(
+        &'a self,
+        id: &'a LayerId,
         out: &mut Vec<Op>,
-        emitted: &rustc_hash::FxHashSet<LayerId>,
-        produced: &rustc_hash::FxHashSet<LayerId>,
-        cache: &mut ProbeCache,
+        emitted: &rustc_hash::FxHashSet<&'a LayerId>,
+        produced: &rustc_hash::FxHashSet<&'a LayerId>,
+        cache: &mut ProbeCache<'a>,
     ) {
         let Some(node) = self.nodes.get(id) else {
             return;
@@ -8088,14 +8035,12 @@ impl GfxState {
         self.emit_image_subtree(id, out, emitted, produced, cache);
     }
 
-    /// 组(layer set)上的 `T/TA/TID`:引擎按层表统一解析配对(组也是层),
-    /// 把组离屏纹理当作 `YS_Texture1`;配对可以是图像层或组。
-    /// 未取证到独立微场景前标 `Likely`,但不再静默当普通组画掉。
-    fn group_transition_op(
-        &self,
-        id: &LayerId,
-        layer: &Arc<Layer>,
-        cache: &mut ProbeCache,
+    /// 组(layer set)上的 `T/TA/TID`
+    fn group_transition_op<'a>(
+        &'a self,
+        id: &'a LayerId,
+        layer: &'a Arc<Layer>,
+        cache: &mut ProbeCache<'a>,
     ) -> Option<Op> {
         let t = layer.transition.as_ref()?;
         let fade = t.fade_value()?;
@@ -8112,37 +8057,32 @@ impl GfxState {
             ta: t.ta,
             tid: t.tid.clone(),
             from_layer: Some(id.clone()),
-            // 组过渡的 `from` 是组离屏纹理,配对层即 TID 本身。
             to_layer: Some(tid.clone()),
-            // `to_base=None`:后端读配对层当前表面,变换已算在表面里。
             mask_transform: MaskTransform::default(),
             layer: l,
         }))
     }
 
-    fn emit_children_ops(
-        &self,
-        parent: &LayerId,
+    fn emit_children_ops<'a>(
+        &'a self,
+        parent: &'a LayerId,
         out: &mut Vec<Op>,
-        emitted: &rustc_hash::FxHashSet<LayerId>,
-        produced: &rustc_hash::FxHashSet<LayerId>,
-        cache: &mut ProbeCache,
+        emitted: &rustc_hash::FxHashSet<&'a LayerId>,
+        produced: &rustc_hash::FxHashSet<&'a LayerId>,
+        cache: &mut ProbeCache<'a>,
     ) {
-        for child in self.sorted_children(Some(parent), cache).iter() {
+        for &child in self.sorted_children(Some(parent), cache).iter() {
             self.emit_node_ops(child, out, emitted, produced, cache);
         }
     }
 
-    /// 按绘制语义收集会被合成的层/组:
-    /// - 组隐藏 ⇒ 整棵子树不参与合成(`emit_node_ops` 直接 return);
-    /// - 图像层隐藏只影响自身,子层仍按各自 E 位绘制;
-    /// - 根(窗口图层集/被读组)自身 E 位不限制入口,与屏幕/离屏 pass 一致。
-    fn collect_composited(&self, roots: &[LayerId]) -> rustc_hash::FxHashSet<LayerId> {
+    /// 按绘制语义收集会被合成的层/组
+    fn collect_composited<'a>(&'a self, roots: &[&'a LayerId]) -> rustc_hash::FxHashSet<&'a LayerId> {
         let mut out = rustc_hash::FxHashSet::default();
-        let mut stack: Vec<(LayerId, bool)> =
-            roots.iter().cloned().map(|id| (id, true)).collect();
+        let mut stack: Vec<(&'a LayerId, bool)> =
+            roots.iter().copied().map(|id| (id, true)).collect();
         while let Some((id, is_root)) = stack.pop() {
-            let Some(node) = self.nodes.get(&id) else {
+            let Some(node) = self.nodes.get(id) else {
                 continue;
             };
             if node.layer.is_group() {
@@ -8151,14 +8091,14 @@ impl GfxState {
                 }
                 out.insert(id);
                 for child in &node.children {
-                    stack.push((child.clone(), false));
+                    stack.push((child, false));
                 }
             } else {
                 if node.layer.visible {
-                    out.insert(id.clone());
+                    out.insert(id);
                 }
                 for child in &node.children {
-                    stack.push((child.clone(), false));
+                    stack.push((child, false));
                 }
             }
         }
@@ -8166,78 +8106,74 @@ impl GfxState {
     }
 
     /// 收集一个 op 引用到的全部图层 id(含掩码/过渡配对/复制源/图像源)。
-    ///
-    /// 帧投影的 `active_layers` 与屏幕快照的 `layer_ids` 共用这一份口径:
-    /// 任何被 op 引用的层都必须进入后端层索引,否则规划期查找会退化成
-    /// “层不存在”。两处手写 match 容易漂移,集中在这里。
-    fn for_each_op_layer(op: &Op, mut f: impl FnMut(LayerId)) {
+    fn for_each_op_layer<'a>(op: &'a Op, mut f: impl FnMut(&'a LayerId)) {
         match op {
             Op::Layer(layer) => {
-                f(layer.id.clone());
+                f(&layer.id);
                 if let Some(mask) = &layer.mask {
-                    f(mask.clone());
+                    f(mask);
                 }
             }
             Op::Group(group) => {
-                f(group.layer.id.clone());
-                f(group.offscreen.clone());
+                f(&group.layer.id);
+                f(&group.offscreen);
                 if let Some(mask) = &group.layer.mask {
-                    f(mask.clone());
+                    f(mask);
                 }
             }
             Op::Transition(t) => {
-                f(t.layer.id.clone());
+                f(&t.layer.id);
                 if let Some(id) = &t.from_layer {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(id) = t.tid.as_ref() {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(id) = &t.to_layer {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(mask) = &t.layer.mask {
-                    f(mask.clone());
+                    f(mask);
                 }
             }
             Op::Mask(m) => {
-                f(m.layer.id.clone());
-                f(m.mask.clone());
+                f(&m.layer.id);
+                f(&m.mask);
             }
             Op::Copy(c) => {
-                f(c.dest.clone());
+                f(&c.dest);
                 match &c.source {
                     CopySource::Layer(id)
                     | CopySource::Group(id)
-                    | CopySource::Screen(id) => f(id.clone()),
+                    | CopySource::Screen(id) => f(id),
                 }
             }
             Op::Image(i) => {
-                f(i.source.clone());
+                f(&i.source);
                 if let Some(id) = &i.source2 {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(id) = &i.source3 {
-                    f(id.clone());
+                    f(id);
                 }
                 if let Some(target) = &i.target {
-                    f(target.clone());
+                    f(target);
                 }
             }
         }
     }
 
     /// 本帧有可执行加工/复制把像素写进表面的层(官方 `层+0x90`)。
-    fn surface_producers(&self) -> rustc_hash::FxHashSet<LayerId> {
+    fn surface_producers(&self) -> rustc_hash::FxHashSet<&LayerId> {
         let mut produced = rustc_hash::FxHashSet::default();
         for image in &self.image_log {
             if image.status == OpStatus::Executable {
-                produced.insert(image.target.clone().unwrap_or_else(|| image.source.clone()));
+                produced.insert(image.target.as_ref().unwrap_or(&image.source));
             }
         }
         for copy in &self.copy_log {
             if copy.status == OpStatus::Executable {
-                produced.insert(copy.dest.clone());
+                produced.insert(&copy.dest);
             }
         }
         produced
@@ -8245,70 +8181,61 @@ impl GfxState {
 
     /// 图像节点及其非组后代的绘制顺序 = 引擎后序:子层全部先于本层。
     /// 组子节点只输出 `Op::Group`(其内部在本组的 Offscreen pass)。
-    fn emit_image_subtree(
-        &self,
-        id: &LayerId,
+    fn emit_image_subtree<'a>(
+        &'a self,
+        id: &'a LayerId,
         out: &mut Vec<Op>,
-        emitted: &rustc_hash::FxHashSet<LayerId>,
-        produced: &rustc_hash::FxHashSet<LayerId>,
-        cache: &mut ProbeCache,
+        emitted: &rustc_hash::FxHashSet<&'a LayerId>,
+        produced: &rustc_hash::FxHashSet<&'a LayerId>,
+        cache: &mut ProbeCache<'a>,
     ) {
-        enum Frame {
-            Enter(LayerId),
-            Group(LayerId),
-            Emit(LayerId),
+        enum Frame<'a> {
+            Enter(&'a LayerId),
+            Group(&'a LayerId),
+            Emit(&'a LayerId),
         }
-        let mut stack = vec![Frame::Enter(id.clone())];
+        let mut stack = vec![Frame::Enter(id)];
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Enter(id) => {
-                    let Some(node) = self.nodes.get(&id) else {
+                    let Some(node) = self.nodes.get(id) else {
                         continue;
                     };
-                    stack.push(Frame::Emit(id.clone()));
-                    for child in self.sorted_children(Some(&id), cache).iter().rev() {
-                        if self.nodes.get(child).is_some_and(|n| n.layer.is_group()) {
-                            stack.push(Frame::Group(child.clone()));
-                        } else {
-                            stack.push(Frame::Enter(child.clone()));
+                    stack.push(Frame::Emit(id));
+                    if !node.children.is_empty() {
+                        for &child in self.sorted_children(Some(id), cache).iter().rev() {
+                            if self.nodes.get(child).is_some_and(|n| n.layer.is_group()) {
+                                stack.push(Frame::Group(child));
+                            } else {
+                                stack.push(Frame::Enter(child));
+                            }
                         }
                     }
-                    let _ = node;
                 }
                 Frame::Group(id) => {
-                    let Some(node) = self.nodes.get(&id) else {
+                    let Some(node) = self.nodes.get(id) else {
                         continue;
                     };
                     if node.layer.visible
-                        && emitted.contains(&id)
-                        && self.group_has_visible_content(&id, cache)
+                        && emitted.contains(id)
+                        && self.group_has_visible_content(id, cache)
                     {
-                        if let Some(op) = self.group_transition_op(&id, &node.layer, cache) {
+                        if let Some(op) = self.group_transition_op(id, &node.layer, cache) {
                             out.push(op);
                         } else {
                             out.push(Op::Group(crate::group::GroupDraw {
                                 layer: Arc::clone(&node.layer),
-                                offscreen: id,
+                                offscreen: id.clone(),
                             }));
                         }
                     }
                 }
                 Frame::Emit(id) => {
-                    let Some(node) = self.nodes.get(&id) else {
+                    let Some(node) = self.nodes.get(id) else {
                         continue;
                     };
-                    // 层的**表面**可以没有基图:官方 `CGACT` 在命令时刻
-                    // malloc 一块表面写进 `*(层+0x90)`(REA `0x42f809`
-                    // 尾部 `*(iVar4 + 0x90) = local_68`),之后绘制读的就是
-                    // 它,与 `+0x78`(源图指针)无关。所以「无基图」不等于
-                    // 「画不出像素」—— 只要本帧有可执行的图像加工/复制把像素
-                    // 产出到该层,它就是可绘制的。
-                    //
-                    // 旧实现按 `texture != None` 过滤,会让
-                    // `es_SPExec.yst` 的动画帧层(基图 None、像素来自
-                    // `SIZE2` 加工)整层不上屏 ⇒ 立绘眨眼/换表情闪空白。
                     let has_surface =
-                        !matches!(node.layer.texture, TextureRef::None) || produced.contains(&id);
+                        !matches!(node.layer.texture, TextureRef::None) || produced.contains(id);
                     if node.layer.visible && has_surface {
                         out.push(self.op_for_layer(&node.layer, cache));
                     }
@@ -8317,7 +8244,7 @@ impl GfxState {
         }
     }
 
-    fn op_for_layer(&self, layer: &Arc<Layer>, cache: &mut ProbeCache) -> Op {
+    fn op_for_layer<'a>(&'a self, layer: &'a Arc<Layer>, cache: &mut ProbeCache<'a>) -> Op {
         if !layer.parts.is_empty() {
             let mut l = Arc::clone(layer);
             Arc::make_mut(&mut l)
@@ -8382,7 +8309,7 @@ impl GfxState {
     /// 组 → 离屏纹理;图像层 → 该层当前纹理。空纹理(= 层不存在内容)或
     /// 无可见内容的组视为“配对不可用”,由调用方回退单纹理普通层
     /// (asm `0x415558-0x415577` 同族判定)。
-    fn transition_pair(&self, tid: &LayerId, cache: &mut ProbeCache) -> Option<TextureRef> {
+    fn transition_pair<'a>(&'a self, tid: &'a LayerId, cache: &mut ProbeCache<'a>) -> Option<TextureRef> {
         self.nodes.get(tid).and_then(|n| {
             if n.layer.is_group() {
                 if self.group_has_visible_content(tid, cache) {
@@ -8391,32 +8318,17 @@ impl GfxState {
                     None
                 }
             } else {
-                // **配对层存在就成立**,哪怕它没有基图。
-                //
-                // `es_Sprite.yst:4608` 用 `CG[ID=$TR1 … FILE=""]` 建过渡 mask 层,
-                // 之后 `CGACT[ID=$TRBUF1 ID2=$TR1 SIZE=1 …]` 把图案做进它的
-                // **表面**。旧实现把 `TextureRef::None` 判成"无配对",整条过渡
-                // op 退化成普通层绘制 —— 立绘 `SP.TR(11)` 淡出于是完全没发生
-                // (2026-10-27 实机:立绘直接消失)。
-                // 像素由后端的 `to_base`(基图)/`to_layer`(加工表面)解析。
                 Some(n.layer.texture.clone())
             }
         })
     }
 
-    /// 配对层的**基图**(引擎 `YS_Texture2 = 层+0x21c`)。
-    ///
-    /// 官方转场取样的是基图,不是 `CGACT` 加工表面(`+0x90`)。配对层自己是
-    /// `FILE=""` 空壳、图案由 `CGACT[ID=$TRBUF ID2=$TR1 SIZE=1]` 做进表面时,
-    /// 基图取自该 SIZE 命令的 `source_texture`(图案资产本体);配对层自身与
-    /// 源层的 `REVERSE`/镜像算子都参与采样(engine frame 762)。没有基图时
-    /// 返回 `None`,由后端回退加工表面。
-    fn transition_mask_base(&self, tid: &LayerId, cache: &mut ProbeCache) -> Option<TextureRef> {
+    fn transition_mask_base<'a>(&'a self, tid: &'a LayerId, cache: &mut ProbeCache<'a>) -> Option<TextureRef> {
         if let Some(hit) = cache.mask_base.get(tid) {
             return hit.clone();
         }
         let result = self.transition_mask_base_uncached(tid);
-        cache.mask_base.insert(tid.clone(), result.clone());
+        cache.mask_base.insert(tid, result.clone());
         result
     }
 
@@ -8470,10 +8382,10 @@ impl GfxState {
     /// TODO(主人 2026-11-24): 主人计划重构。正确解是把图层显示状态与像素
     /// 加工分开建模、转场按官方取样点直接取表面,届时 `MaskTransform` 整段
     /// 删除,不靠采样侧补偿。
-    fn transition_mask_transform(
-        &self,
-        tid: &LayerId,
-        cache: &mut ProbeCache,
+    fn transition_mask_transform<'a>(
+        &'a self,
+        tid: &'a LayerId,
+        cache: &mut ProbeCache<'a>,
     ) -> MaskTransform {
         if let Some(hit) = cache.mask_transform.get(tid) {
             return *hit;
@@ -8490,7 +8402,7 @@ impl GfxState {
                 _ => {}
             }
         }
-        cache.mask_transform.insert(tid.clone(), transform);
+        cache.mask_transform.insert(tid, transform);
         transform
     }
 

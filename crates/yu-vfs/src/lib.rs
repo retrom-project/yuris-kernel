@@ -96,6 +96,11 @@ pub trait DataSource: Send {
     /// reads hit warm caches instead of serializing round trips.
     fn prefetch_keys(&self, _keys: &[LookupKey]) {}
 
+    /// Advisory hint that sequential archive entries immediately following `path`
+    /// (up to `count` entries) are likely to be read soon (e.g. dialogue voice lines
+    /// or adjacent sprite variations inside a `.ypf` pack).
+    fn prefetch_after(&self, _path: &LookupKey, _count: usize) {}
+
     /// 按归一键判断存在性。
     fn exists(&self, path: &LookupKey) -> bool;
 

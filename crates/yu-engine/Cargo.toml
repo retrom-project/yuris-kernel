@@ -18,7 +18,6 @@ log = "0.4"
 memchr = "2"
 sha1 = "0.10"
 sha2 = "0.10"
-wgpu = { version = "30.0.1", optional = true }
 yu-backend-soft = { path = "../yu-render/soft" }
 yu-render-core = { path = "../yu-render/core" }
 yu-backend-wgpu = { path = "../yu-render/wgpu", optional = true }
@@ -36,4 +35,8 @@ yu-vfs = { path = "../yu-vfs" }
 # `host_clock::local_now` 读本地时区(`@_TIME` 注入)。桌面与 Android 共用;
 # wasm 没有进程级本地时区,不链它(见 host_clock 模块文档)。
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = { version = "30.0.1", optional = true }
 time = { version = "0.3", features = ["local-offset"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30.0.1", optional = true, default-features = false, features = ["std", "parking_lot", "wgsl", "webgl"] }

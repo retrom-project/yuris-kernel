@@ -1,18 +1,18 @@
 {
   "schemaVersion": 1,
   "forkRepository": "https://github.com/retrom-project/yuris-kernel",
-  "defaultBranch": "retrom/g464f6a6bf6bd",
+  "defaultBranch": "retrom/g21c5d1c24c4e",
   "upstreamMirrorBranch": "master",
   "upstreams": [
     {
       "role": "engine",
       "repository": "https://github.com/NotFaceGUI/yuris-kernel",
       "refType": "COMMIT",
-      "ref": "464f6a6bf6bd1c535df07ca3265dec40a32ccbf6",
-      "commit": "464f6a6bf6bd1c535df07ca3265dec40a32ccbf6"
+      "ref": "21c5d1c24c4eab018eb09b5f094a6b35b3be6a2c",
+      "commit": "21c5d1c24c4eab018eb09b5f094a6b35b3be6a2c"
     }
   ],
-  "releaseTagPattern": "^retrom-core-g464f6a6bf6bd-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "releaseTagPattern": "^retrom-core-g21c5d1c24c4e-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
   "adapterAbi": "yuris-host-v1",
   "releaseAssets": [
     "yuris.mjs",

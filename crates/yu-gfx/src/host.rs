@@ -128,6 +128,10 @@ impl GraphicsHost for GfxHost {
         self.state.borrow_mut().set_pointer(x, y);
     }
 
+    fn take_prefetch_hints(&mut self, out: &mut Vec<Vec<u8>>) {
+        self.state.borrow_mut().take_prefetch_hints(out);
+    }
+
     fn capture_layer(&mut self, id: &[u8]) -> Result<Option<CapturedImage>, Diag> {
         let GfxHost { state, capture, .. } = self;
         match capture {

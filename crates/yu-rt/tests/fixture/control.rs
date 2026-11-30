@@ -1058,3 +1058,395 @@ fn gosub_keeps_pint_and_pstr_groups_apart() {
         "$_PSTR(1) 保持 \"CMD\"(不被同编号 PINT 覆盖)"
     );
 }
+
+// ---------------------------------------------------------------- FastCmd parity (record_events=false)
+
+#[test]
+fn fast_path_loop_if_false_fusion_and_let_match_slow_path() {
+    let build_project = || {
+        let mut b = ProjectBuilder::new();
+        let sys = b.sysvars.len() as u16;
+        let v_i = sys; // loop index
+        let v_sum = sys + 1; // scalar sum
+        let v_div = sys + 2; // compound /= fallback
+        let v_tmp = sys + 3; // declared each iteration
+        let v_arr1 = sys + 4; // 1D array [8]
+        let v_arr2 = sys + 5; // 2D array [2, 4]
+        let v_else_hits = sys + 6;
+        b.vars = vec![
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_i,
+                value_type: 1,
+                dims: vec![],
+                init: Init::Int(0),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_sum,
+                value_type: 1,
+                dims: vec![],
+                init: Init::Int(0),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_div,
+                value_type: 1,
+                dims: vec![],
+                init: Init::Int(1024),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_tmp,
+                value_type: 1,
+                dims: vec![],
+                init: Init::Int(99),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_arr1,
+                value_type: 1,
+                dims: vec![8],
+                init: Init::Int(0),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_arr2,
+                value_type: 1,
+                dims: vec![2, 4],
+                init: Init::Int(0),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_else_hits,
+                value_type: 1,
+                dims: vec![],
+                init: Init::Int(0),
+            },
+        ];
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        // 0: LOOP[SET=8] -> LOOPEND at 19
+        // 1: INT[@tmp = @i + 1]
+        // 2: IF[@i < 4] else=0 end=4   (false on iterations 4..8 -> triggers IF+IFEND fusion!)
+        // 3:   LET[@sum += @tmp]
+        // 4: IFEND
+        // 5: IF[@i == 2] else=8 end=13
+        // 6:   LET[@else_hits += 10]
+        // 7:   IFBLEND
+        // 8: ELSE[@i == 6] next=11 end=13
+        // 9:   LET[@else_hits += 20]
+        // 10:  IFBLEND
+        // 11: ELSE (unconditional)
+        // 12:  LET[@else_hits += 1]
+        // 13: IFEND
+        // 14: LET[@arr1[@i] = @i * 3]
+        // 15: LET[@arr2[0, 1] += @i]
+        // 16: LET[@div /= 2]           (op_code=4 -> LetScalarInt fallback)
+        // 17: INT[@tmp]                (default 0)
+        // 18: LET[@i += 1]
+        // 19: LOOPEND
+        // 20: END
+        b.scripts = vec![vec![
+            GroupSpec::new(OP_LOOP).window(0, ex::i8_(8)).jump(19),
+            GroupSpec::new(OP_INT)
+                .window(0, ex::r#ref(0x40, v_tmp))
+                .window(0, ex::cat(&[ex::get(0x40, v_i), ex::i8_(1), ex::op(0x2b)])),
+            GroupSpec::new(OP_IF)
+                .window(0, ex::cat(&[ex::get(0x40, v_i), ex::i8_(4), ex::op(0x3c)]))
+                .jump(0)
+                .jump(4),
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 1u16 << 8, ex::r#ref(0x40, v_sum))
+                .window(0, ex::get(0x40, v_tmp)),
+            GroupSpec::new(OP_IFEND),
+            GroupSpec::new(OP_IF)
+                .window(0, ex::cat(&[ex::get(0x40, v_i), ex::i8_(2), ex::op(0x3d)]))
+                .jump(8)
+                .jump(13),
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 1u16 << 8, ex::r#ref(0x40, v_else_hits))
+                .window(0, ex::i8_(10)),
+            GroupSpec::new(OP_IFBLEND),
+            GroupSpec::new(11)
+                .window(0, ex::cat(&[ex::get(0x40, v_i), ex::i8_(6), ex::op(0x3d)]))
+                .jump(11)
+                .jump(13),
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 1u16 << 8, ex::r#ref(0x40, v_else_hits))
+                .window(0, ex::i8_(20)),
+            GroupSpec::new(OP_IFBLEND),
+            GroupSpec::new(11).window(0, Vec::new()).jump(0).jump(13),
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 1u16 << 8, ex::r#ref(0x40, v_else_hits))
+                .window(0, ex::i8_(1)),
+            GroupSpec::new(OP_IFEND),
+            GroupSpec::new(OP_LET)
+                .window(
+                    0,
+                    ex::cat(&[ex::r#ref(0x40, v_arr1), ex::get(0x40, v_i), ex::aload()]),
+                )
+                .window(0, ex::cat(&[ex::get(0x40, v_i), ex::i8_(3), ex::op(0x2a)])),
+            GroupSpec::new(OP_LET)
+                .window_tagged(
+                    0,
+                    0,
+                    1u16 << 8,
+                    ex::cat(&[
+                        ex::r#ref(0x40, v_arr2),
+                        ex::i8_(0),
+                        ex::i8_(1),
+                        ex::aload(),
+                    ]),
+                )
+                .window(0, ex::get(0x40, v_i)),
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 4u16 << 8, ex::r#ref(0x40, v_div))
+                .window(0, ex::i8_(2)),
+            GroupSpec::new(OP_INT).window(0, ex::r#ref(0x40, v_tmp)),
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 1u16 << 8, ex::r#ref(0x40, v_i))
+                .window(0, ex::i8_(1)),
+            GroupSpec::new(OP_LOOPEND),
+            GroupSpec::new(OP_END),
+        ]];
+        (b, sys)
+    };
+
+    let (b_slow, sys) = build_project();
+    let mut vm_slow = Vm::boot(
+        Box::new(b_slow.build()),
+        BootConfig {
+            record_events: true,
+            ..BootConfig::default()
+        },
+    )
+    .expect("boot slow");
+    let r_slow = vm_slow.tick_at(0, &no_input());
+    assert!(r_slow.errors.is_empty(), "{:?}", r_slow.errors);
+
+    let (b_fast, _) = build_project();
+    let mut vm_fast = Vm::boot(
+        Box::new(b_fast.build()),
+        BootConfig {
+            record_events: false,
+            ..BootConfig::default()
+        },
+    )
+    .expect("boot fast");
+    let r_fast = vm_fast.tick_at(0, &no_input());
+    assert!(r_fast.errors.is_empty(), "{:?}", r_fast.errors);
+
+    // Command hit counts (including fused false IF + IFEND) must match slow path exactly.
+    assert_eq!(vm_fast.command_hits(), vm_slow.command_hits());
+    assert_eq!(vm_fast.command_hits()[OP_IF as usize], 16);
+    assert_eq!(vm_fast.command_hits()[OP_IFEND as usize], 16);
+
+    // Every scalar and array value must match slow path and analytical expectations.
+    assert_eq!(
+        vm_fast.store().read(VarRef::new(VarSpace::At, sys), &[]).unwrap(),
+        Value::Int(8)
+    );
+    assert_eq!(
+        vm_fast.store().read(VarRef::new(VarSpace::At, sys + 1), &[]).unwrap(),
+        Value::Int(1 + 2 + 3 + 4)
+    );
+    assert_eq!(
+        vm_fast.store().read(VarRef::new(VarSpace::At, sys + 2), &[]).unwrap(),
+        Value::Int(1024 >> 8)
+    );
+    assert_eq!(
+        vm_fast.store().read(VarRef::new(VarSpace::At, sys + 3), &[]).unwrap(),
+        Value::Int(0)
+    );
+    assert_eq!(
+        vm_fast.store().read(VarRef::new(VarSpace::At, sys + 6), &[]).unwrap(),
+        Value::Int(10 + 20 + 6)
+    );
+    for idx in 0..8i64 {
+        assert_eq!(
+            vm_fast
+                .store()
+                .read(VarRef::new(VarSpace::At, sys + 4), &[idx])
+                .unwrap(),
+            Value::Int(idx * 3)
+        );
+    }
+    assert_eq!(
+        vm_fast
+            .store()
+            .read(VarRef::new(VarSpace::At, sys + 5), &[0, 1])
+            .unwrap(),
+        Value::Int(28)
+    );
+    for off in [0u16, 1, 2, 3, 6] {
+        let vr = VarRef::new(VarSpace::At, sys + off);
+        assert_eq!(
+            vm_fast.store().read(vr, &[]).unwrap(),
+            vm_slow.store().read(vr, &[]).unwrap()
+        );
+    }
+}
+
+#[test]
+fn fast_path_let_array_oob_matches_slow_path_error() {
+    let build_project = || {
+        let mut b = ProjectBuilder::new();
+        let sys = b.sysvars.len() as u16;
+        let v_i = sys;
+        let v_arr = sys + 1;
+        b.vars = vec![
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_i,
+                value_type: 1,
+                dims: vec![],
+                init: Init::Int(0),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: v_arr,
+                value_type: 1,
+                dims: vec![2],
+                init: Init::Int(0),
+            },
+        ];
+        b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+        b.entry(0, 0);
+        // Iteration 1 writes @arr[0]=7 (warms FastCmd::LetArray1Int),
+        // Iteration 2 writes @arr[1]=7, Iteration 3 writes @arr[2]=7 (OOB fatal).
+        b.scripts = vec![vec![
+            GroupSpec::new(OP_LOOP).window(0, ex::i8_(3)).jump(3),
+            GroupSpec::new(OP_LET)
+                .window(
+                    0,
+                    ex::cat(&[ex::r#ref(0x40, v_arr), ex::get(0x40, v_i), ex::aload()]),
+                )
+                .window(0, ex::i8_(7)),
+            GroupSpec::new(OP_LET)
+                .window_tagged(0, 0, 1u16 << 8, ex::r#ref(0x40, v_i))
+                .window(0, ex::i8_(1)),
+            GroupSpec::new(OP_LOOPEND),
+            GroupSpec::new(OP_END),
+        ]];
+        (b, v_arr)
+    };
+
+    let (b_slow, _) = build_project();
+    let mut vm_slow = Vm::boot(
+        Box::new(b_slow.build()),
+        BootConfig {
+            record_events: true,
+            ..BootConfig::default()
+        },
+    )
+    .expect("boot slow");
+    let r_slow = vm_slow.tick_at(0, &no_input());
+    let slow_oob: Vec<_> = vm_slow
+        .diags()
+        .iter()
+        .filter(|d| d.code == yu_rt::code::rt::VAR_SHAPE)
+        .map(|d| (d.detail.clone(), d.where_.clone()))
+        .collect();
+    assert_eq!(slow_oob.len(), 1, "slow path must emit one VAR_SHAPE diag");
+    assert!(r_slow.errors.is_empty(), "{:?}", r_slow.errors);
+
+    let (b_fast, v_arr) = build_project();
+    let mut vm_fast = Vm::boot(
+        Box::new(b_fast.build()),
+        BootConfig {
+            record_events: false,
+            ..BootConfig::default()
+        },
+    )
+    .expect("boot fast");
+    let r_fast = vm_fast.tick_at(0, &no_input());
+    let fast_oob: Vec<_> = vm_fast
+        .diags()
+        .iter()
+        .filter(|d| d.code == yu_rt::code::rt::VAR_SHAPE)
+        .map(|d| (d.detail.clone(), d.where_.clone()))
+        .collect();
+    assert_eq!(fast_oob, slow_oob, "fast path OOB diag must match slow path");
+    assert!(r_fast.errors.is_empty(), "{:?}", r_fast.errors);
+    assert_eq!(vm_fast.command_hits(), vm_slow.command_hits());
+    assert_eq!(
+        vm_fast
+            .store()
+            .read(VarRef::new(VarSpace::At, v_arr), &[0])
+            .unwrap(),
+        Value::Int(7)
+    );
+    assert_eq!(
+        vm_fast
+            .store()
+            .read(VarRef::new(VarSpace::At, v_arr), &[1])
+            .unwrap(),
+        Value::Int(7)
+    );
+}
+
+#[test]
+fn fast_path_set_translation_rebuilds_fast_scripts_cleanly() {
+    let mut b = ProjectBuilder::new();
+    let sys = b.sysvars.len() as u16;
+    b.vars = vec![VarSpec {
+        kind: 1,
+        group: 0,
+        script_id: 0,
+        var_id: sys,
+        value_type: 1,
+        dims: vec![],
+        init: Init::Int(0),
+    }];
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    // LOOP 2: LET[@v += 1]; WAIT[FRAME=1]; LOOPEND; END
+    b.scripts = vec![vec![
+        GroupSpec::new(OP_LOOP).window(0, ex::i8_(2)).jump(3),
+        GroupSpec::new(OP_LET)
+            .window_tagged(0, 0, 1u16 << 8, ex::r#ref(0x40, sys))
+            .window(0, ex::i8_(1)),
+        GroupSpec::new(OP_WAIT).window(0, ex::i8_(1)),
+        GroupSpec::new(OP_LOOPEND),
+        GroupSpec::new(OP_END),
+    ]];
+    let mut vm = Vm::boot(
+        Box::new(b.build()),
+        BootConfig {
+            record_events: false,
+            ..BootConfig::default()
+        },
+    )
+    .expect("boot");
+    vm.tick_at(0, &no_input());
+    assert_eq!(
+        vm.store().read(VarRef::new(VarSpace::At, sys), &[]).unwrap(),
+        Value::Int(1)
+    );
+    // Clearing caches mid-execution must rebuild both cmd_cache and fast_scripts seamlessly.
+    vm.set_translation(None);
+    vm.tick_at(16, &no_input());
+    assert_eq!(
+        vm.store().read(VarRef::new(VarSpace::At, sys), &[]).unwrap(),
+        Value::Int(2)
+    );
+}

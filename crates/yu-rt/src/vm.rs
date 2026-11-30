@@ -471,6 +471,8 @@ fn build_sysvar_fast(sysvars: &crate::sysvar_abi::SysVarTable, sys_count: u16) -
 #[derive(Default)]
 pub struct Cmd {
     pub opcode: u8,
+    /// Startup-resolved dispatch tag cached on the command to avoid per-instruction `handler_of` lookups.
+    pub kind: crate::vm::handlers::HandlerKind,
     pub name: String,
     pub pc: u32,
     pub windows: Vec<CmdWindow>,
@@ -2444,8 +2446,12 @@ impl Vm {
             let frame = self.frame;
             let script = Some(self.cur_script);
             let pc = Some(self.cur_pc);
-            if let Some(host) = self.graphics_host.as_mut() {
+            if let Some(mut host) = self.graphics_host.take() {
                 host.apply_domain(domain, name, &args, frame, script, pc);
+                if domain == crate::event::Domain::Graphics && name == "CG" {
+                    self.flush_gfx_prefetch_hints(host.as_mut());
+                }
+                self.graphics_host = Some(host);
             }
             return;
         }
@@ -2485,8 +2491,19 @@ impl Vm {
         );
         let mut consumed_by_host = false;
         if graphics_relevant {
-            if let Some(host) = self.graphics_host.as_mut() {
+            if let Some(mut host) = self.graphics_host.take() {
                 host.apply_event(&ev);
+                if matches!(
+                    &ev,
+                    VmEvent::DomainCall {
+                        domain: crate::event::Domain::Graphics,
+                        name,
+                        ..
+                    } if name == "CG"
+                ) {
+                    self.flush_gfx_prefetch_hints(host.as_mut());
+                }
+                self.graphics_host = Some(host);
                 // 只有同步宿主确实消费过,才能安全跳过入队;没有宿主的
                 // 测试/探针仍依赖 `drain_events` 驱动 `GfxState`。
                 consumed_by_host = true;
@@ -2849,6 +2866,11 @@ impl Vm {
             });
         }
         cmd.opcode = group.opcode;
+        cmd.kind = self
+            .handler_of
+            .get(group.opcode as usize)
+            .copied()
+            .unwrap_or(crate::vm::handlers::HandlerKind::Unknown);
         cmd.name.clear();
         cmd.name.push_str(name);
         cmd.pc = st.pc;
@@ -3105,10 +3127,10 @@ impl Vm {
                 other => Err(other.clone()),
             });
         }
-        if let Some(simple) = w.simple {
+        if let Some(simple) = w.simple.as_ref() {
             let codec = self.script_codec;
             let mut access = VmAccess { vm: self, st };
-            return Evaluator::with_codec(&mut access, codec).eval_simple_raw(&simple);
+            return Evaluator::with_codec(&mut access, codec).eval_simple_raw(simple);
         }
         let v = self.eval_window(st, w)?;
         Ok(match v {
@@ -3122,10 +3144,10 @@ impl Vm {
         if let Some(value) = &w.const_value {
             return Ok(value.clone());
         }
-        if let Some(simple) = w.simple {
+        if let Some(simple) = w.simple.as_ref() {
             let codec = self.script_codec;
             let mut access = VmAccess { vm: self, st };
-            return Evaluator::with_codec(&mut access, codec).eval_simple(&simple);
+            return Evaluator::with_codec(&mut access, codec).eval_simple(simple);
         }
         if let Some(instrs) = w.instrs.as_deref() {
             if let Some(var) = crate::expr::single_value_var(instrs) {
@@ -3170,12 +3192,12 @@ impl Vm {
         if let Some(value) = &w.const_value {
             return value.to_int_param();
         }
-        if let Some(simple) = w.simple {
+        if let Some(simple) = w.simple.as_ref() {
             let codec = self.script_codec;
             let mut access = VmAccess { vm: self, st };
             return Evaluator::with_codec(&mut access, codec)
                 .with_int_flavor()
-                .eval_simple(&simple)?
+                .eval_simple(simple)?
                 .to_int_param();
         }
         let instrs = match &w.instrs {
@@ -3778,11 +3800,7 @@ impl TaskExecutor for Vm {
                 }
             }
             if let Some(Some(cmd)) = script_cmds.get(st.pc as usize) {
-                let kind = self
-                    .handler_of
-                    .get(cmd.opcode as usize)
-                    .copied()
-                    .unwrap_or(crate::vm::handlers::HandlerKind::Unknown);
+                let kind = cmd.kind;
                 match kind {
                     crate::vm::handlers::HandlerKind::Noop => {
                         st.pc = st.pc.wrapping_add(1);
@@ -3836,38 +3854,85 @@ impl TaskExecutor for Vm {
                         let to = if else_pc != 0 { else_pc } else { end_pc };
                         if to != 0 {
                             let cmd_pc = cmd.pc;
-                            self.cur_script = st.script_id;
+                            let cmd_script = st.script_id;
+                            self.cur_script = cmd_script;
                             self.cur_pc = cmd_pc;
                             self.cur_opcode = u16::from(cmd.opcode);
-                            st.pc = st.pc.wrapping_add(1);
                             if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
                                 *hit += 1;
                             }
-                            st.if_stack.push(IfFrame {
-                                entry_pc: cmd_pc,
-                                end_pc,
-                                base_a: st.base_a,
-                                loop_depth: st.loops.len(),
-                            });
                             let res = self.eval_condition(&mut st, &cmd.windows[0]);
                             match res {
-                                Ok(truthy) => {
-                                    if !truthy {
-                                        st.pc = to;
-                                    }
+                                Ok(true) => {
+                                    st.pc = cmd_pc.wrapping_add(1);
+                                    st.if_stack.push(IfFrame {
+                                        entry_pc: cmd_pc,
+                                        end_pc,
+                                        base_a: st.base_a,
+                                        loop_depth: st.loops.len(),
+                                    });
                                     if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
                                         restore_cmds!();
-                                        self.cur_script = st.script_id;
-                                        self.cur_pc = cmd_pc;
+                                        self.drain_other_read_diags();
+                                    }
+                                    pumped += 1;
+                                    continue;
+                                }
+                                Ok(false) => {
+                                    // Fuse false `IF` + target `IFEND` (no `ELSE`, target cached
+                                    // as `Ifend`, within `cap`) to skip pushing/popping `if_stack`.
+                                    if else_pc == 0
+                                        && cap.is_none_or(|limit| pumped.saturating_add(2) <= limit)
+                                    {
+                                        if let Some(Some(end_cmd)) =
+                                            script_cmds.get(end_pc as usize)
+                                        {
+                                            if end_cmd.kind
+                                                == crate::vm::handlers::HandlerKind::Ifend
+                                            {
+                                                if let Some(hit) = self
+                                                    .command_hits
+                                                    .get_mut(end_cmd.opcode as usize)
+                                                {
+                                                    *hit += 1;
+                                                }
+                                                st.pc = end_pc.wrapping_add(1);
+                                                if self
+                                                    .other
+                                                    .as_ref()
+                                                    .is_some_and(|o| o.has_read_diags.get())
+                                                {
+                                                    restore_cmds!();
+                                                    self.drain_other_read_diags();
+                                                }
+                                                pumped += 2;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    st.if_stack.push(IfFrame {
+                                        entry_pc: cmd_pc,
+                                        end_pc,
+                                        base_a: st.base_a,
+                                        loop_depth: st.loops.len(),
+                                    });
+                                    st.pc = to;
+                                    if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
+                                        restore_cmds!();
                                         self.drain_other_read_diags();
                                     }
                                     pumped += 1;
                                     continue;
                                 }
                                 Err(e) => {
+                                    st.pc = cmd_pc.wrapping_add(1);
+                                    st.if_stack.push(IfFrame {
+                                        entry_pc: cmd_pc,
+                                        end_pc,
+                                        base_a: st.base_a,
+                                        loop_depth: st.loops.len(),
+                                    });
                                     restore_cmds!();
-                                    self.cur_script = st.script_id;
-                                    self.cur_pc = cmd_pc;
                                     self.drain_other_read_diags();
                                     let out = self.handle_step_error(&id, e);
                                     if matches!(out, Ok(StepOutcome::Continue))
@@ -3886,265 +3951,110 @@ impl TaskExecutor for Vm {
                             }
                         }
                     }
+                    _ => {}
+                }
+                // Compact shared dispatch for `ELSE`/`LET`/`DECLARE`/`GOSUB`/`RETURN`/general cmds.
+                // Sharing a single post-dispatch outcome/error block keeps `pump_task` small so
+                // wasm/JIT register allocators keep the hot interpreter loop in registers.
+                let cmd_script = st.script_id;
+                let cmd_pc = cmd.pc;
+                self.cur_script = cmd_script;
+                self.cur_pc = cmd_pc;
+                self.cur_opcode = u16::from(cmd.opcode);
+                st.pc = st.pc.wrapping_add(1);
+                let res = match kind {
                     crate::vm::handlers::HandlerKind::Else
                         if cmd.windows.is_empty()
                             || (cmd.windows.len() >= 3 && !st.if_stack.is_empty()) =>
                     {
-                        let cmd_pc = cmd.pc;
-                        self.cur_script = st.script_id;
-                        self.cur_pc = cmd_pc;
-                        self.cur_opcode = u16::from(cmd.opcode);
-                        st.pc = st.pc.wrapping_add(1);
                         if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
                             *hit += 1;
                         }
                         if cmd.windows.is_empty() || cmd.windows[0].payload.is_empty() {
-                            pumped += 1;
-                            continue;
-                        }
-                        let end_pc = st.if_stack[st.if_stack.len() - 1].end_pc;
-                        let next = cmd.windows[1].rec.length;
-                        let to = if next != 0 { next } else { end_pc };
-                        match self.eval_condition(&mut st, &cmd.windows[0]) {
-                            Ok(truthy) => {
+                            Ok(StepOutcome::Continue)
+                        } else {
+                            let end_pc = st.if_stack[st.if_stack.len() - 1].end_pc;
+                            let next = cmd.windows[1].rec.length;
+                            let to = if next != 0 { next } else { end_pc };
+                            self.eval_condition(&mut st, &cmd.windows[0]).map(|truthy| {
                                 if !truthy {
                                     st.pc = to;
                                 }
-                                if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
-                                    restore_cmds!();
-                                    self.cur_script = st.script_id;
-                                    self.cur_pc = cmd_pc;
-                                    self.drain_other_read_diags();
-                                }
-                                pumped += 1;
-                                continue;
-                            }
-                            Err(e) => {
-                                restore_cmds!();
-                                self.cur_script = st.script_id;
-                                self.cur_pc = cmd_pc;
-                                self.drain_other_read_diags();
-                                let out = self.handle_step_error(&id, e);
-                                if matches!(out, Ok(StepOutcome::Continue))
-                                    && self.pending_effects.is_empty()
-                                {
-                                    pumped += 1;
-                                    continue;
-                                }
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                if out.is_ok() {
-                                    self.exec_slot = Some((id, st));
-                                }
-                                return (pumped, Some(out));
-                            }
+                                StepOutcome::Continue
+                            })
                         }
                     }
                     crate::vm::handlers::HandlerKind::Let => {
-                        let cmd_pc = cmd.pc;
-                        self.cur_script = st.script_id;
-                        self.cur_pc = cmd_pc;
-                        self.cur_opcode = u16::from(cmd.opcode);
-                        st.pc = st.pc.wrapping_add(1);
                         if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
                             *hit += 1;
                         }
-                        let res = self.op_let(&mut st, cmd);
-                        match res {
-                            Ok(StepOutcome::Continue) => {
-                                if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
-                                    restore_cmds!();
-                                    self.cur_script = st.script_id;
-                                    self.cur_pc = cmd_pc;
-                                    self.drain_other_read_diags();
-                                }
-                                pumped += 1;
-                                continue;
-                            }
-                            Err(e) => {
-                                restore_cmds!();
-                                self.cur_script = st.script_id;
-                                self.cur_pc = cmd_pc;
-                                self.drain_other_read_diags();
-                                let out = self.handle_step_error(&id, e);
-                                if matches!(out, Ok(StepOutcome::Continue))
-                                    && self.pending_effects.is_empty()
-                                {
-                                    pumped += 1;
-                                    continue;
-                                }
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                if out.is_ok() {
-                                    self.exec_slot = Some((id, st));
-                                }
-                                return (pumped, Some(out));
-                            }
-                            Ok(other) => {
-                                restore_cmds!();
-                                self.cur_script = st.script_id;
-                                self.cur_pc = cmd_pc;
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                let out = self.finish_step_result(id, st, task, Ok(other));
-                                return (pumped, Some(out));
-                            }
-                        }
+                        self.op_let(&mut st, cmd)
                     }
                     crate::vm::handlers::HandlerKind::Declare => {
-                        let cmd_pc = cmd.pc;
-                        self.cur_script = st.script_id;
-                        self.cur_pc = cmd_pc;
-                        self.cur_opcode = u16::from(cmd.opcode);
-                        st.pc = st.pc.wrapping_add(1);
                         if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
                             *hit += 1;
                         }
-                        let res = self.op_declare(&mut st, cmd);
-                        match res {
-                            Ok(StepOutcome::Continue) => {
-                                if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
-                                    restore_cmds!();
-                                    self.cur_script = st.script_id;
-                                    self.cur_pc = cmd_pc;
-                                    self.drain_other_read_diags();
-                                }
-                                pumped += 1;
-                                continue;
-                            }
-                            Err(e) => {
-                                restore_cmds!();
-                                self.cur_script = st.script_id;
-                                self.cur_pc = cmd_pc;
-                                self.drain_other_read_diags();
-                                let out = self.handle_step_error(&id, e);
-                                if matches!(out, Ok(StepOutcome::Continue))
-                                    && self.pending_effects.is_empty()
-                                {
-                                    pumped += 1;
-                                    continue;
-                                }
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                if out.is_ok() {
-                                    self.exec_slot = Some((id, st));
-                                }
-                                return (pumped, Some(out));
-                            }
-                            Ok(other) => {
-                                restore_cmds!();
-                                self.cur_script = st.script_id;
-                                self.cur_pc = cmd_pc;
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                let out = self.finish_step_result(id, st, task, Ok(other));
-                                return (pumped, Some(out));
-                            }
-                        }
+                        self.op_declare(&mut st, cmd)
                     }
-                    crate::vm::handlers::HandlerKind::OtherGosub
-                    | crate::vm::handlers::HandlerKind::OtherReturn => {
-                        let cmd_script = st.script_id;
-                        let cmd_pc = cmd.pc;
-                        self.cur_script = cmd_script;
-                        self.cur_pc = cmd_pc;
-                        self.cur_opcode = u16::from(cmd.opcode);
-                        st.pc = st.pc.wrapping_add(1);
+                    crate::vm::handlers::HandlerKind::OtherGosub => {
                         if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
                             *hit += 1;
                         }
-                        let res = if matches!(kind, crate::vm::handlers::HandlerKind::OtherGosub) {
-                            self.other_op_gosub(&mut st, cmd)
-                        } else {
-                            self.other_op_return(&mut st, cmd)
-                        };
-                        match res {
-                            Ok(StepOutcome::Continue) => {
-                                if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
-                                    restore_cmds!();
-                                    self.cur_script = cmd_script;
-                                    self.cur_pc = cmd_pc;
-                                    self.drain_other_read_diags();
-                                }
-                                pumped += 1;
-                                continue;
-                            }
-                            Err(e) => {
-                                restore_cmds!();
-                                self.cur_script = cmd_script;
-                                self.cur_pc = cmd_pc;
-                                self.drain_other_read_diags();
-                                let out = self.handle_step_error(&id, e);
-                                if matches!(out, Ok(StepOutcome::Continue))
-                                    && self.pending_effects.is_empty()
-                                {
-                                    pumped += 1;
-                                    continue;
-                                }
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                if out.is_ok() {
-                                    self.exec_slot = Some((id, st));
-                                }
-                                return (pumped, Some(out));
-                            }
-                            Ok(other) => {
-                                restore_cmds!();
-                                self.cur_script = cmd_script;
-                                self.cur_pc = cmd_pc;
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                let out = self.finish_step_result(id, st, task, Ok(other));
-                                return (pumped, Some(out));
-                            }
-                        }
+                        self.other_op_gosub(&mut st, cmd)
                     }
-                    _ => {
-                        let cmd_pc = cmd.pc;
-                        self.cur_script = st.script_id;
-                        self.cur_pc = cmd_pc;
-                        self.cur_opcode = u16::from(cmd.opcode);
-                        st.pc = st.pc.wrapping_add(1);
-                        let res = self.dispatch(&mut st, task, cmd);
+                    crate::vm::handlers::HandlerKind::OtherReturn => {
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        self.other_op_return(&mut st, cmd)
+                    }
+                    _ => self.dispatch(&mut st, task, cmd),
+                };
+                match res {
+                    Ok(StepOutcome::Continue) => {
                         if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
+                            restore_cmds!();
+                            self.cur_script = cmd_script;
+                            self.cur_pc = cmd_pc;
                             self.drain_other_read_diags();
                         }
-                        match res {
-                            Ok(StepOutcome::Continue) => {
-                                if !self.pending_effects.is_empty() {
-                                    restore_cmds!();
-                                    task.pc = st.pc;
-                                    task.script_id = st.script_id;
-                                    self.exec_slot = Some((id, st));
-                                    return (pumped, Some(Ok(StepOutcome::Continue)));
-                                }
-                                pumped += 1;
-                                continue;
-                            }
-                            Err(e) => {
-                                restore_cmds!();
-                                let out = self.handle_step_error(&id, e);
-                                if matches!(out, Ok(StepOutcome::Continue))
-                                    && self.pending_effects.is_empty()
-                                {
-                                    pumped += 1;
-                                    continue;
-                                }
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                if out.is_ok() {
-                                    self.exec_slot = Some((id, st));
-                                }
-                                return (pumped, Some(out));
-                            }
-                            Ok(other) => {
-                                restore_cmds!();
-                                task.pc = st.pc;
-                                task.script_id = st.script_id;
-                                let out = self.finish_step_result(id, st, task, Ok(other));
-                                return (pumped, Some(out));
-                            }
+                        if !self.pending_effects.is_empty() {
+                            restore_cmds!();
+                            task.pc = st.pc;
+                            task.script_id = st.script_id;
+                            self.exec_slot = Some((id, st));
+                            return (pumped, Some(Ok(StepOutcome::Continue)));
                         }
+                        pumped += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        restore_cmds!();
+                        self.cur_script = cmd_script;
+                        self.cur_pc = cmd_pc;
+                        self.drain_other_read_diags();
+                        let out = self.handle_step_error(&id, e);
+                        if matches!(out, Ok(StepOutcome::Continue))
+                            && self.pending_effects.is_empty()
+                        {
+                            pumped += 1;
+                            continue;
+                        }
+                        task.pc = st.pc;
+                        task.script_id = st.script_id;
+                        if out.is_ok() {
+                            self.exec_slot = Some((id, st));
+                        }
+                        return (pumped, Some(out));
+                    }
+                    Ok(other) => {
+                        restore_cmds!();
+                        self.cur_script = cmd_script;
+                        self.cur_pc = cmd_pc;
+                        task.pc = st.pc;
+                        task.script_id = st.script_id;
+                        let out = self.finish_step_result(id, st, task, Ok(other));
+                        return (pumped, Some(out));
                     }
                 }
             }

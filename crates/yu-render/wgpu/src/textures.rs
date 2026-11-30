@@ -233,7 +233,7 @@ impl TextureCache {
             self.asset_ids.remove(key);
         }
         let bytes = texture.rgba.len();
-        let started = std::time::Instant::now();
+        let started = yu_log::clock::Instant::now();
         let uploaded = self.upload(ctx, width, height, &texture.rgba, "asset texture")?;
         let upload_us = started.elapsed().as_micros() as u64;
         self.asset_ids.insert(key.to_vec(), (uploaded, generation));

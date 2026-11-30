@@ -3539,6 +3539,33 @@ impl Engine {
         }
     }
 
+    /// 用新的 GPU 上下文原地恢复 `WgpuRenderer`(浏览器 `webglcontextrestored` 无感恢复)。
+    ///
+    /// 保留全部 VM/存档/音频/已解码 CPU 纹理与字体状态,重建 GPU 管线与表面,
+    /// 刷新 `SAVE[ID]` 抓帧源并作废 `GfxState` 已烘焙前缀,使下一帧完整重绘当前画面。
+    #[cfg(feature = "wgpu")]
+    pub fn replace_gpu_context(&mut self, ctx: yu_backend_wgpu::GpuContext) -> CliResult<()> {
+        let snapshot_source = match &mut self.renderer {
+            Renderer::Wgpu { renderer, .. } => {
+                renderer
+                    .rebind_context(ctx)
+                    .map_err(|d| Failure::runtime(format!("重建 wgpu 上下文失败: {d}")))?;
+                Some(renderer.snapshot_source())
+            }
+            Renderer::Soft(_) => None,
+        };
+        if let (Some(bridge), Some(source)) = (self.capture_bridge.as_mut(), snapshot_source) {
+            bridge.set_source(source);
+            bridge.set_eager(false);
+        }
+        if let Some(state) = &self.state {
+            state.borrow().invalidate_baked();
+        }
+        self.last_render_out = None;
+        self.last_screen = None;
+        Ok(())
+    }
+
     /// 同步读回当前屏幕纹理到 `last_surface`(流式模式下 `last_surface`
     /// 是上一帧后缓冲;`--shot` 前先刷新,保证末帧精确)。
     pub fn refresh_screen_surface(&mut self) -> CliResult<()> {
@@ -3596,12 +3623,17 @@ impl SoundLoader for VfsSoundLoader {
         if !self.source.exists(&key) {
             return Ok(None);
         }
-        self.source.open(&key).map(Some).map_err(|d| {
+        let bytes = self.source.open(&key).map_err(|d| {
             yu_sound::error::recoverable(
                 yu_sound::error::code::FILE_READ,
                 format!("读取声音文件失败: {d}"),
             )
-        })
+        })?;
+        // After the foreground read completes, warm the next couple of archive-order
+        // sound entries (e.g. next dialogue voices in `vo.ypf`) without contending with
+        // the current synchronous read.
+        self.source.prefetch_after(&key, 2);
+        Ok(Some(bytes))
     }
 }
 

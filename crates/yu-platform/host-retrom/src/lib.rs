@@ -3,10 +3,13 @@
 //! Runs inside a dedicated Web Worker with:
 //! - Synchronous bounded range reads via `yurisReadAt(fileId, offset, out)` over SharedArrayBuffer
 //! - Native `.sd` save overlay via `SaveFs` bridged to JS `SaveStore`
-//! - Pure-Rust software compositor (`yu-backend-soft`) outputting RGBA8 frames
+//! - Hardware GPU rendering via `yu-backend-wgpu` (WebGL2 on `OffscreenCanvas`) with automatic
+//!   fallback to `yu-backend-soft` RGBA8 software compositing
 //! - Pure-Rust audio mixer (`yu-sound`) bridged to an AudioWorklet via stereo f32 PCM
 
 #![allow(clippy::result_large_err)]
+
+mod present;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -14,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use js_sys::{Array, Uint8Array};
+use present::WebPresenter;
 use wasm_bindgen::prelude::*;
 use yu_engine::engine::{AudioOut, Backend, Engine, EngineOptions, FontChoice};
 use yu_engine::host_paths::HostPathOverrides;
@@ -72,6 +76,12 @@ const MAX_RANGE_CHUNK: usize = 4 * 1024 * 1024;
 const READER_BUF_SIZE: usize = 64 * 1024;
 const PREFETCH_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
 const PREFETCH_LOOKAHEAD_WINDOWS: u64 = 3;
+const SMALL_FILE_CACHE_MAX_FILE: u64 = 8 * 1024 * 1024;
+const SMALL_FILE_CACHE_BUDGET: usize = 32 * 1024 * 1024;
+const SMALL_PROBE_MAX_LEN: usize = 64;
+const RANGE_WINDOW_BYTES: u64 = 512 * 1024;
+const RANGE_WINDOW_MAX_REQ: usize = 256 * 1024;
+const RANGE_WINDOW_BUDGET: usize = 8 * 1024 * 1024;
 
 fn read_remote_exact(file_id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
     let total_end = offset.saturating_add(out.len() as u64);
@@ -194,9 +204,198 @@ impl Seek for RemoteRangeReader {
     }
 }
 
+/// Zero-copy `Read + Seek` cursor over an `Arc<Vec<u8>>` whole-file cache entry.
+struct ArcBytesReader {
+    data: Arc<Vec<u8>>,
+    pos: usize,
+}
+
+impl ArcBytesReader {
+    fn new(data: Arc<Vec<u8>>) -> Self {
+        Self { data, pos: 0 }
+    }
+}
+
+impl Read for ArcBytesReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.data.len() || out.is_empty() {
+            return Ok(0);
+        }
+        let n = out.len().min(self.data.len() - self.pos);
+        out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Seek for ArcBytesReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next = match style {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::End(n) => self.data.len() as i128 + n as i128,
+            SeekFrom::Current(n) => self.pos as i128 + n as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to negative position",
+            ));
+        }
+        self.pos = usize::try_from(next).unwrap_or(usize::MAX);
+        Ok(self.pos as u64)
+    }
+}
+
+/// Bounded LRU whole-file cache for small remote files (e.g. `.ymv` movie/animation chunks,
+/// configs, small scripts) so repeated small range reads do not incur synchronous Worker IPC.
+struct SmallFileCache {
+    budget: usize,
+    total_bytes: usize,
+    clock: u64,
+    entries: HashMap<u32, (Arc<Vec<u8>>, u64)>,
+}
+
+impl SmallFileCache {
+    fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            total_bytes: 0,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, file_id: u32) -> Option<Arc<Vec<u8>>> {
+        let entry = self.entries.get_mut(&file_id)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.1 = self.clock;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert(&mut self, file_id: u32, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        let len = bytes.len();
+        let data = Arc::new(bytes);
+        if len > self.budget {
+            return data;
+        }
+        if let Some((old, _)) = self.entries.remove(&file_id) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+        while self.total_bytes + len > self.budget {
+            let Some((&victim, _)) = self.entries.iter().min_by_key(|(_, (_, ts))| *ts) else {
+                break;
+            };
+            if let Some((removed, _)) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes += len;
+        self.entries.insert(file_id, (Arc::clone(&data), self.clock));
+        data
+    }
+}
+
+type RangeWindowKey = (u32, u64);
+type CachedBytes = (Arc<Vec<u8>>, u64);
+
+/// Bounded LRU cache of aligned fixed-size windows for large remote files accessed via repeated
+/// small `read_range` calls (e.g. `> 8 MiB` `.ymv` animation files read frame-by-frame).
+struct RangeWindowCache {
+    window_bytes: u64,
+    budget: usize,
+    total_bytes: usize,
+    clock: u64,
+    entries: HashMap<RangeWindowKey, CachedBytes>,
+}
+
+impl RangeWindowCache {
+    fn new(window_bytes: u64, budget: usize) -> Self {
+        Self {
+            window_bytes: window_bytes.max(1),
+            budget,
+            total_bytes: 0,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, file_id: u32, window_idx: u64) -> Option<Arc<Vec<u8>>> {
+        let entry = self.entries.get_mut(&(file_id, window_idx))?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.1 = self.clock;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn insert(&mut self, file_id: u32, window_idx: u64, bytes: Vec<u8>) -> Arc<Vec<u8>> {
+        let len = bytes.len();
+        let data = Arc::new(bytes);
+        if len > self.budget {
+            return data;
+        }
+        if let Some((old, _)) = self.entries.remove(&(file_id, window_idx)) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+        while self.total_bytes + len > self.budget {
+            let Some((&victim, _)) = self.entries.iter().min_by_key(|(_, (_, ts))| *ts) else {
+                break;
+            };
+            if let Some((removed, _)) = self.entries.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.total_bytes += len;
+        self.entries
+            .insert((file_id, window_idx), (Arc::clone(&data), self.clock));
+        data
+    }
+
+    fn read_with<F>(
+        &mut self,
+        file_id: u32,
+        file_size: u64,
+        offset: u64,
+        len: usize,
+        mut fetch: F,
+    ) -> Result<Vec<u8>, String>
+    where
+        F: FnMut(u64, &mut [u8]) -> Result<(), String>,
+    {
+        let mut out = vec![0u8; len];
+        let mut copied = 0usize;
+        while copied < len {
+            let cur = offset + copied as u64;
+            let win_idx = cur / self.window_bytes;
+            let win_start = win_idx * self.window_bytes;
+            let win_len = (file_size - win_start).min(self.window_bytes) as usize;
+            let data = if let Some(hit) = self.get(file_id, win_idx) {
+                hit
+            } else {
+                let mut buf = vec![0u8; win_len];
+                fetch(win_start, &mut buf)?;
+                self.insert(file_id, win_idx, buf)
+            };
+            let in_win = (cur - win_start) as usize;
+            let take = (len - copied).min(data.len().saturating_sub(in_win));
+            if take == 0 {
+                return Err(format!(
+                    "short cached range window: file={file_id} cur={cur} win_len={}",
+                    data.len()
+                ));
+            }
+            out[copied..copied + take].copy_from_slice(&data[in_win..in_win + take]);
+            copied += take;
+        }
+        Ok(out)
+    }
+}
+
 struct RemoteRangeFs {
     by_path: HashMap<String, (u32, u64)>,
     by_lower: HashMap<String, (u32, u64)>,
+    small_cache: Mutex<SmallFileCache>,
+    window_cache: Mutex<RangeWindowCache>,
 }
 
 impl RemoteRangeFs {
@@ -208,7 +407,15 @@ impl RemoteRangeFs {
             by_path.insert(norm.clone(), (idx as u32, *size));
             by_lower.insert(norm.to_ascii_lowercase(), (idx as u32, *size));
         }
-        Self { by_path, by_lower }
+        Self {
+            by_path,
+            by_lower,
+            small_cache: Mutex::new(SmallFileCache::new(SMALL_FILE_CACHE_BUDGET)),
+            window_cache: Mutex::new(RangeWindowCache::new(
+                RANGE_WINDOW_BYTES,
+                RANGE_WINDOW_BUDGET,
+            )),
+        }
     }
 
     fn resolve(&self, rel_path: &str) -> Result<(u32, u64), String> {
@@ -222,11 +429,32 @@ impl RemoteRangeFs {
         }
         Err(format!("remote file not found: {rel_path}"))
     }
+
+    fn get_cached_small_file(&self, id: u32) -> Option<Arc<Vec<u8>>> {
+        self.small_cache.lock().ok()?.get(id)
+    }
+
+    fn load_small_file(&self, id: u32, size: u64) -> Result<Arc<Vec<u8>>, String> {
+        if let Some(hit) = self.get_cached_small_file(id) {
+            return Ok(hit);
+        }
+        let len = usize::try_from(size).map_err(|_| "small file size exceeds usize".to_string())?;
+        let mut bytes = vec![0u8; len];
+        read_remote_exact(id, 0, &mut bytes)?;
+        if let Ok(mut cache) = self.small_cache.lock() {
+            return Ok(cache.insert(id, bytes));
+        }
+        Ok(Arc::new(bytes))
+    }
 }
 
 impl RemoteProjectFs for RemoteRangeFs {
     fn open_reader(&self, rel_path: &str, _size: u64) -> Result<Box<dyn ReadSeek>, String> {
         let (id, size) = self.resolve(rel_path)?;
+        if size > 0 && size <= SMALL_FILE_CACHE_MAX_FILE {
+            let data = self.load_small_file(id, size)?;
+            return Ok(Box::new(ArcBytesReader::new(data)));
+        }
         Ok(Box::new(RemoteRangeReader::new(id, size)))
     }
 
@@ -236,6 +464,33 @@ impl RemoteProjectFs for RemoteRangeFs {
             return Err(format!(
                 "remote range out of bounds: {rel_path} offset={offset} len={len} size={size}"
             ));
+        }
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let is_tiny_header_probe = offset == 0 && len <= SMALL_PROBE_MAX_LEN;
+        if size <= SMALL_FILE_CACHE_MAX_FILE {
+            // Serve immediately if already cached; avoid pulling up to 8 MiB synchronously on a
+            // one-shot 4..64B magic/header probe of an otherwise untouched file.
+            if let Some(data) = self.get_cached_small_file(id) {
+                let start = offset as usize;
+                return Ok(data[start..start + len].to_vec());
+            }
+            if is_tiny_header_probe && size > READER_BUF_SIZE as u64 {
+                let mut out = vec![0u8; len];
+                read_remote_exact(id, 0, &mut out)?;
+                return Ok(out);
+            }
+            let data = self.load_small_file(id, size)?;
+            let start = offset as usize;
+            return Ok(data[start..start + len].to_vec());
+        }
+        if !is_tiny_header_probe && len <= RANGE_WINDOW_MAX_REQ {
+            if let Ok(mut cache) = self.window_cache.lock() {
+                return cache.read_with(id, size, offset, len, |win_off, buf| {
+                    read_remote_exact(id, win_off, buf)
+                });
+            }
         }
         let mut out = vec![0u8; len];
         read_remote_exact(id, offset, &mut out)?;
@@ -632,6 +887,10 @@ fn browser_local_time() -> Option<yu_rt::HostLocalTime> {
 #[wasm_bindgen]
 pub struct WebEngine {
     engine: Engine,
+    presenter: Option<WebPresenter>,
+    gpu_enabled: bool,
+    gpu_context_lost: bool,
+    gpu_info: String,
     sound_slot: SoundSlot,
     sample_rate: u32,
     paused: bool,
@@ -670,6 +929,7 @@ impl WebEngine {
         font_bytes: &[u8],
         patch_kind: &str,
         sample_rate: u32,
+        canvas_js: JsValue,
     ) -> Result<WebEngine, JsValue> {
         #[cfg(target_arch = "wasm32")]
         yu_log::clock::set_live_clock_us(wasm_live_clock_us);
@@ -712,6 +972,14 @@ impl WebEngine {
         let patch = PatchSelection::parse(patch_kind)
             .map_err(|e| JsValue::from_str(&format!("YURIS_PATCH_INVALID: {e}")))?;
 
+        let gpu_setup = match WebPresenter::try_init(canvas_js, 1, 1) {
+            Ok(setup) => setup,
+            Err(err) => {
+                log::warn!(target: "yu-host-retrom", "[gpu] init failed, falling back to soft: {err}");
+                None
+            }
+        };
+
         let mut opts = EngineOptions {
             backend: Backend::Soft,
             local_time: browser_local_time(),
@@ -734,16 +1002,38 @@ impl WebEngine {
             opts.font = FontChoice::HostFont(0);
         }
 
+        let (mut presenter, gpu_info) = if let Some((gpu_ctx, presenter)) = gpu_setup {
+            let info = format!(
+                "{}/{}",
+                gpu_ctx.adapter_info.backend, gpu_ctx.adapter_info.name
+            );
+            opts.backend = Backend::Wgpu;
+            opts.gpu_context = Some(gpu_ctx);
+            (Some(presenter), info)
+        } else {
+            (None, String::new())
+        };
+
         let mut engine = Engine::new(project, opts)
             .map_err(|e| JsValue::from_str(&format!("YURIS_BOOT_FAILED: {e}")))?;
+
+        if let Some(p) = presenter.as_mut() {
+            let vp = engine.viewport();
+            p.resize(vp.width, vp.height);
+        }
 
         let sound_slot: SoundSlot = Arc::new(Mutex::new(None));
         engine.attach_audio(Box::new(WebAudioOut {
             slot: Arc::clone(&sound_slot),
         }));
 
+        let gpu_enabled = presenter.is_some();
         Ok(Self {
             engine,
+            presenter,
+            gpu_enabled,
+            gpu_context_lost: false,
+            gpu_info,
             sound_slot,
             sample_rate: sample_rate.max(8000),
             paused: false,
@@ -752,6 +1042,66 @@ impl WebEngine {
             last_visible_surface: None,
             frame_seq: 0,
         })
+    }
+
+    pub fn uses_gpu(&self) -> bool {
+        self.gpu_enabled
+    }
+
+    pub fn is_gpu_context_lost(&self) -> bool {
+        self.gpu_context_lost
+    }
+
+    /// Invoked on `webglcontextlost`: drops invalidated GPU surface/device handles and suspends
+    /// real-time clock progression while keeping VM/Gfx/Save/Audio state intact until restored.
+    pub fn on_gpu_context_lost(&mut self) {
+        if !self.gpu_enabled {
+            return;
+        }
+        self.presenter = None;
+        if !self.gpu_context_lost {
+            self.gpu_context_lost = true;
+            if !self.paused {
+                self.engine.release_all_inputs();
+                self.engine.suspend();
+            }
+        }
+    }
+
+    /// Invoked on `webglcontextrestored`: rebuilds `WebPresenter` and `WgpuRenderer` on the
+    /// restored `OffscreenCanvas`, invalidates baked GPU layer prefixes so the next frame
+    /// re-renders cleanly, and resumes clock progression when not user-paused.
+    pub fn recover_gpu_context(&mut self, canvas_js: JsValue) -> Result<bool, JsValue> {
+        if !self.gpu_enabled {
+            return Ok(false);
+        }
+        let vp = self.engine.viewport();
+        let setup = WebPresenter::try_init(canvas_js, vp.width, vp.height)
+            .map_err(|e| JsValue::from_str(&format!("YURIS_GPU_RESTORE_FAILED: {e}")))?;
+        let Some((gpu_ctx, mut presenter)) = setup else {
+            return Ok(false);
+        };
+        let info = format!(
+            "{}/{}",
+            gpu_ctx.adapter_info.backend, gpu_ctx.adapter_info.name
+        );
+        self.engine
+            .replace_gpu_context(gpu_ctx)
+            .map_err(|e| JsValue::from_str(&format!("YURIS_GPU_RESTORE_FAILED: {e}")))?;
+        presenter.resize(vp.width, vp.height);
+        self.presenter = Some(presenter);
+        self.gpu_info = info;
+        if self.gpu_context_lost {
+            self.gpu_context_lost = false;
+            if !self.paused {
+                self.engine.resume();
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn gpu_info(&self) -> String {
+        self.gpu_info.clone()
     }
 
     pub fn width(&self) -> u32 {
@@ -764,7 +1114,7 @@ impl WebEngine {
 
     pub fn step(&mut self, now_ms: f64) -> Result<i32, JsValue> {
         yu_log::clock::set_now_ms(now_ms);
-        if self.paused {
+        if self.paused || self.gpu_context_lost {
             return Ok(self.engine.lifecycle().host_code());
         }
         // Keep external audio clock active only while AudioWorklet is actively pulling PCM.
@@ -784,18 +1134,63 @@ impl WebEngine {
             .engine
             .tick_realtime()
             .map_err(|e| JsValue::from_str(&format!("YURIS_TICK_FAILED: {e}")))?;
-        let changed = self
-            .last_surface
-            .as_ref()
-            .is_none_or(|prev| !Arc::ptr_eq(prev, &rendered.surface));
-        if changed {
-            if is_surface_visible(&rendered.surface) {
-                self.last_visible_surface = Some(Arc::clone(&rendered.surface));
+
+        if self.gpu_enabled {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let mut lost = false;
+                if let Some((id, w, h, texture)) = self.engine.screen_texture() {
+                    if let Some(presenter) = self.presenter.as_mut() {
+                        match presenter.present(texture, id, w, h) {
+                            Ok(present::PresentOutcome::Presented) => {
+                                self.frame_seq = self.frame_seq.wrapping_add(1);
+                            }
+                            Ok(present::PresentOutcome::Skipped) => {}
+                            Ok(present::PresentOutcome::ContextLost) => {
+                                lost = true;
+                            }
+                            Err(e) => {
+                                return Err(JsValue::from_str(&format!(
+                                    "YURIS_PRESENT_FAILED: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                if lost {
+                    self.on_gpu_context_lost();
+                }
             }
-            self.last_surface = Some(rendered.surface);
-            self.frame_seq = self.frame_seq.wrapping_add(1);
+        } else {
+            let changed = self
+                .last_surface
+                .as_ref()
+                .is_none_or(|prev| !Arc::ptr_eq(prev, &rendered.surface));
+            if changed {
+                if is_surface_visible(&rendered.surface) {
+                    self.last_visible_surface = Some(Arc::clone(&rendered.surface));
+                }
+                self.last_surface = Some(rendered.surface);
+                self.frame_seq = self.frame_seq.wrapping_add(1);
+            }
         }
         Ok(self.engine.lifecycle().host_code())
+    }
+
+    pub fn prepare_screenshot(&mut self) -> bool {
+        if self.gpu_enabled
+            && !self.gpu_context_lost
+            && self.presenter.is_some()
+            && self.engine.refresh_screen_surface().is_ok()
+        {
+            if let Some(surface) = self.engine.last_surface_shared() {
+                if is_surface_visible(&surface) {
+                    self.last_visible_surface = Some(Arc::clone(&surface));
+                }
+                self.last_surface = Some(surface);
+            }
+        }
+        self.screenshot_surface().is_some()
     }
 
     pub fn frame_seq(&self) -> u32 {
@@ -886,20 +1281,24 @@ impl WebEngine {
     pub fn pause(&mut self) {
         if !self.paused {
             self.paused = true;
-            self.engine.release_all_inputs();
-            self.engine.suspend();
+            if !self.gpu_context_lost {
+                self.engine.release_all_inputs();
+                self.engine.suspend();
+            }
         }
     }
 
     pub fn resume(&mut self) {
         if self.paused {
             self.paused = false;
-            self.engine.resume();
+            if !self.gpu_context_lost {
+                self.engine.resume();
+            }
         }
     }
 
     pub fn render_audio(&self, out: &mut [f32]) {
-        if self.paused || out.is_empty() {
+        if self.paused || self.gpu_context_lost || out.is_empty() {
             out.fill(0.0);
             return;
         }
@@ -954,8 +1353,27 @@ impl WebEngine {
             }
             None => (0, 0, 0, 0, String::new()),
         };
+        let backend = if self.gpu_enabled {
+            "wgpu"
+        } else {
+            "soft"
+        };
+        let gpu_escaped = escape_json_str(&self.gpu_info);
+        let top_cmds = escape_json_str(
+            &self
+                .engine
+                .top_commands(8)
+                .into_iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        let actions_escaped = escape_json_str(&actions_str);
         format!(
-            "{{\"frame\":{},\"tick_ms\":{:.1},\"vm_ms\":{:.1},\"snd_ms\":{:.1},\"snd_stream_ms\":{:.1},\"snd_dec\":{},\"snd_frames\":{},\"preload_ms\":{:.1},\"preload_n\":{},\"preload_err\":{},\"text_ms\":{:.1},\"build_ms\":{:.1},\"render_ms\":{:.1},\"cap_ms\":{:.1},\"img_ms\":{:.1},\"ipaint_ms\":{:.1},\"isize_ms\":{:.1},\"icomp_ms\":{:.1},\"ipix_ms\":{:.1},\"copy_ms\":{:.1},\"off_ms\":{:.1},\"scr_ms\":{:.1},\"rdec_ms\":{:.1},\"cmds\":{},\"ops\":{},\"exec\":{},\"passes\":{},\"layers\":{},\"vis\":{},\"iops\":{},\"cops\":{},\"lops\":{},\"tops\":{},\"acts\":\"{}\"}}",
+            "{{\"backend\":\"{}\",\"gpu\":\"{}\",\"top_cmds\":\"{}\",\"frame\":{},\"tick_ms\":{:.1},\"vm_ms\":{:.1},\"snd_ms\":{:.1},\"snd_stream_ms\":{:.1},\"snd_dec\":{},\"snd_frames\":{},\"preload_ms\":{:.1},\"preload_n\":{},\"preload_err\":{},\"text_ms\":{:.1},\"build_ms\":{:.1},\"render_ms\":{:.1},\"cap_ms\":{:.1},\"img_ms\":{:.1},\"ipaint_ms\":{:.1},\"isize_ms\":{:.1},\"icomp_ms\":{:.1},\"ipix_ms\":{:.1},\"copy_ms\":{:.1},\"off_ms\":{:.1},\"scr_ms\":{:.1},\"rdec_ms\":{:.1},\"cmds\":{},\"ops\":{},\"exec\":{},\"passes\":{},\"layers\":{},\"vis\":{},\"iops\":{},\"cops\":{},\"lops\":{},\"tops\":{},\"acts\":\"{}\"}}",
+            backend,
+            gpu_escaped,
+            top_cmds,
             self.engine.frame(),
             rep.tick_ms,
             self.engine.vm_ms(),
@@ -989,7 +1407,123 @@ impl WebEngine {
             copy_ops,
             layer_ops,
             trans_ops,
-            actions_str,
+            actions_escaped,
         )
+    }
+}
+
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_file_cache_lru_evicts_oldest_within_budget() {
+        let mut cache = SmallFileCache::new(10);
+        let a = cache.insert(1, vec![1, 2, 3, 4]);
+        assert_eq!(&*a, &[1, 2, 3, 4]);
+        let _ = cache.insert(2, vec![5, 6, 7, 8]);
+        // Touch file 1 so file 2 becomes LRU.
+        assert!(cache.get(1).is_some());
+        let _ = cache.insert(3, vec![9, 10, 11, 12]);
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
+        assert!(cache.get(3).is_some());
+        assert!(cache.total_bytes <= 10);
+    }
+
+    #[test]
+    fn small_file_cache_skips_entries_larger_than_budget() {
+        let mut cache = SmallFileCache::new(4);
+        let big = cache.insert(7, vec![0u8; 8]);
+        assert_eq!(big.len(), 8);
+        assert!(cache.get(7).is_none());
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn range_window_cache_coalesces_cross_boundary_and_evicts_lru() {
+        use std::cell::Cell;
+        let file: Vec<u8> = (0u8..20u8).collect();
+        let mut cache = RangeWindowCache::new(8, 16);
+        let fetches = Cell::new(0usize);
+        let mut fetch = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+            fetches.set(fetches.get() + 1);
+            let start = off as usize;
+            buf.copy_from_slice(&file[start..start + buf.len()]);
+            Ok(())
+        };
+
+        // Sequential reads inside window 0 fetch once.
+        let r1 = cache.read_with(30, 20, 0, 4, &mut fetch).unwrap();
+        let r2 = cache.read_with(30, 20, 4, 4, &mut fetch).unwrap();
+        assert_eq!(r1, vec![0, 1, 2, 3]);
+        assert_eq!(r2, vec![4, 5, 6, 7]);
+        assert_eq!(fetches.get(), 1);
+
+        // Cross-window read [6..12) hits cached window 0 and fetches window 1.
+        let r3 = cache.read_with(30, 20, 6, 6, &mut fetch).unwrap();
+        assert_eq!(r3, vec![6, 7, 8, 9, 10, 11]);
+        assert_eq!(fetches.get(), 2);
+
+        // EOF-clamped tail window 2 ([16..20), 4 bytes) evicts LRU window 0 (total budget 16).
+        let r4 = cache.read_with(30, 20, 14, 6, &mut fetch).unwrap();
+        assert_eq!(r4, vec![14, 15, 16, 17, 18, 19]);
+        assert_eq!(fetches.get(), 3);
+        assert!(cache.total_bytes <= 16);
+        assert!(cache.get(30, 0).is_none());
+        assert!(cache.get(30, 1).is_some());
+        assert!(cache.get(30, 2).is_some());
+    }
+
+    #[test]
+    fn software_renderer_filter_matches_emulators_not_hardware() {
+        assert!(present::is_software_renderer_name(
+            "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)))"
+        ));
+        assert!(present::is_software_renderer_name("llvmpipe (LLVM 17.0.6, 256 bits)"));
+        assert!(present::is_software_renderer_name("Microsoft Basic Render Driver"));
+        assert!(present::is_software_renderer_name("Mesa swrast"));
+        assert!(!present::is_software_renderer_name(
+            "ANGLE (Intel, Vulkan 1.4.305 (Intel(R) UHD Graphics 730))"
+        ));
+        assert!(!present::is_software_renderer_name("Apple M3 Pro"));
+    }
+
+    #[test]
+    fn escape_json_str_handles_quotes_backslashes_and_controls() {
+        assert_eq!(
+            escape_json_str("a\"b\\c\nd\re\tf\x01"),
+            "a\\\"b\\\\c\\nd\\re\\tf "
+        );
+    }
+
+    #[test]
+    fn arc_bytes_reader_read_and_seek() {
+        let mut reader = ArcBytesReader::new(Arc::new(b"abcdef".to_vec()));
+        let mut buf = [0u8; 2];
+        assert_eq!(reader.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf, b"ab");
+        assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 4);
+        assert_eq!(reader.read(&mut buf).unwrap(), 2);
+        assert_eq!(&buf, b"ef");
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+        assert!(reader.seek(SeekFrom::Start(0)).is_ok());
+        assert!(reader.seek(SeekFrom::Current(-1)).is_err());
     }
 }

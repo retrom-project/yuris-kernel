@@ -3,7 +3,7 @@ name = "yu-host-retrom"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Retrom browser WASM runtime host for yuris-kernel (on-demand range VFS, SaveFs overlay, soft RGBA surface, stereo AudioWorklet PCM)"
+description = "Retrom browser WASM runtime host for yuris-kernel (on-demand range VFS, SaveFs overlay, wgpu WebGL2 + soft RGBA fallback, stereo AudioWorklet PCM)"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -13,8 +13,10 @@ path = "src/lib.rs"
 [dependencies]
 js-sys = "=0.3.107"
 log = "0.4"
+pollster = "0.4"
 wasm-bindgen = "=0.2.130"
-yu-engine = { path = "../../yu-engine", default-features = false }
+yu-backend-wgpu = { path = "../../yu-render/wgpu" }
+yu-engine = { path = "../../yu-engine" }
 yu-log = { path = "../../yu-log" }
 yu-platform-input = { path = "../input" }
 yu-render-core = { path = "../../yu-render/core" }
@@ -22,3 +24,7 @@ yu-rt = { path = "../../yu-rt" }
 yu-save = { path = "../../yu-save" }
 yu-sound = { path = "../../yu-sound" }
 yu-vfs = { path = "../../yu-vfs" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "webgl"] }
+web-sys = { version = "=0.3.107", features = ["OffscreenCanvas", "WebGl2RenderingContext"] }

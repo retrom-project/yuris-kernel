@@ -18,6 +18,26 @@ export async function create(options) {
   let stopped = false, readyState = false, nextId = 0, frames = 0;
   let status = {progress: false, revision: "0", changed: false};
   const pending = new Map();
+  const recentPrefetch = new Map();
+  let inFlightPrefetch = 0;
+  const PREFETCH_WINDOW_BYTES = 2 * 1024 * 1024;
+  const PREFETCH_MAX_WINDOWS = 4;
+  const PREFETCH_MAX_IN_FLIGHT = 3;
+  const PREFETCH_DEDUPE_MS = 3000;
+  const PREFETCH_RECENT_CAP = 32;
+  const markWindowWarm = (fileIdx, offset, length, now) => {
+    const end = offset + length;
+    let winIdx = Math.floor(offset / PREFETCH_WINDOW_BYTES);
+    const lastWin = Math.floor(Math.max(offset, end - 1) / PREFETCH_WINDOW_BYTES);
+    while (winIdx <= lastWin) {
+      const key = `${fileIdx}:${winIdx}`;
+      if (!recentPrefetch.has(key) && recentPrefetch.size >= PREFETCH_RECENT_CAP) {
+        recentPrefetch.delete(recentPrefetch.keys().next().value);
+      }
+      recentPrefetch.set(key, now);
+      winIdx += 1;
+    }
+  };
 
   const command = (type, values = {}) => new Promise((resolve, reject) => {
     if (stopped) {
@@ -65,11 +85,10 @@ export async function create(options) {
           canvas.style.aspectRatio = `${message.width} / ${message.height}`;
           disposeInput?.setSize(message.width, message.height);
         } else if (message.type === "prefetch") {
-          const WINDOW_BYTES = 2 * 1024 * 1024;
-          const MAX_WINDOWS = 4;
-          const seen = new Set();
+          const now = performance.now();
+          let queued = 0;
           for (const range of message.ranges || []) {
-            if (seen.size >= MAX_WINDOWS) break;
+            if (queued >= PREFETCH_MAX_WINDOWS || inFlightPrefetch >= PREFETCH_MAX_IN_FLIGHT) break;
             const file = files[range.file];
             if (!file || !Number.isSafeInteger(range.offset) || range.offset < 0 ||
                 !Number.isSafeInteger(range.length) || range.length < 1 ||
@@ -78,18 +97,28 @@ export async function create(options) {
             }
             const end = Math.min(file.sizeBytes, range.offset + range.length);
             let pos = range.offset;
-            while (pos < end && seen.size < MAX_WINDOWS) {
-              const winIdx = Math.floor(pos / WINDOW_BYTES);
+            while (pos < end && queued < PREFETCH_MAX_WINDOWS && inFlightPrefetch < PREFETCH_MAX_IN_FLIGHT) {
+              const winIdx = Math.floor(pos / PREFETCH_WINDOW_BYTES);
               const key = `${range.file}:${winIdx}`;
-              if (!seen.has(key)) {
-                seen.add(key);
+              const last = recentPrefetch.get(key);
+              if (last === undefined || now - last >= PREFETCH_DEDUPE_MS) {
+                if (recentPrefetch.size >= PREFETCH_RECENT_CAP) {
+                  recentPrefetch.delete(recentPrefetch.keys().next().value);
+                }
+                recentPrefetch.set(key, now);
+                queued += 1;
+                inFlightPrefetch += 1;
                 // Reading 1 byte warms the entire aligned 2 MB FetchWindow in content-io's
                 // ByteLRU without allocating multi-MB temporary JS buffers.
                 try {
-                  void Promise.resolve(readFile(file.path, pos, 1)).catch(() => {});
-                } catch {}
+                  void Promise.resolve(readFile(file.path, pos, 1))
+                    .catch(() => {})
+                    .finally(() => { inFlightPrefetch = Math.max(0, inFlightPrefetch - 1); });
+                } catch {
+                  inFlightPrefetch = Math.max(0, inFlightPrefetch - 1);
+                }
               }
-              pos = (winIdx + 1) * WINDOW_BYTES;
+              pos = (winIdx + 1) * PREFETCH_WINDOW_BYTES;
             }
           }
         } else if (message.type === "read") {
@@ -100,6 +129,7 @@ export async function create(options) {
                 message.offset + message.length > file.sizeBytes) {
               throw new Error("YURIS_READ_INVALID");
             }
+            markWindowWarm(message.file, message.offset, message.length, performance.now());
             const bytes = await readFile(file.path, message.offset, message.length);
             if (stopped || Atomics.load(state, 0) !== 1) return;
             if (bytes.length !== message.length) throw new Error("YURIS_READ_LENGTH_MISMATCH");

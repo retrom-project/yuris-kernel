@@ -83,7 +83,7 @@ pub fn required_commands(yscm: &crate::tables::YscmTable) -> Result<(), yu_log::
 
 /// 分派热路径的处理器类别(启动期按工程 `ysc.ybn` 名字解析成 opcode 下标表;
 /// 每条命令一次数组取下标,替代逐名字符串比较)。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HandlerKind {
     Gosub,
     Return,
@@ -168,6 +168,7 @@ pub enum HandlerKind {
     /// エラー」并返回 -1(本任务本帧让出,不终止)。DIV-RT-043。
     ScriptError,
     /// 无处理器(手册无页且非域,且不在官方默认槽清单内)。
+    #[default]
     Unknown,
 }
 

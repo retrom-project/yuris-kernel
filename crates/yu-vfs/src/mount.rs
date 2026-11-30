@@ -122,6 +122,18 @@ impl DataSource for Mount {
         }
     }
 
+    fn prefetch_after(&self, path: &LookupKey, count: usize) {
+        if count == 0 {
+            return;
+        }
+        for source in self.sources.iter().rev() {
+            if source.exists(path) {
+                source.prefetch_after(path, count);
+                return;
+            }
+        }
+    }
+
     fn exists(&self, path: &LookupKey) -> bool {
         self.sources.iter().rev().any(|s| s.exists(path))
     }

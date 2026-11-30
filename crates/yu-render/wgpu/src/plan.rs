@@ -320,7 +320,7 @@ pub(crate) fn plan(
     force_bilinear_scale: bool,
     tuning: yu_render_core::RenderTuning,
 ) -> Result<(FramePlan, RenderReport, RenderPhases), Diag> {
-    let started = std::time::Instant::now();
+    let started = yu_log::clock::Instant::now();
     surfaces.begin_frame(frame.frame);
     let materialized = targets.materialized_ids();
     targets.prune_snapshots(&live_snapshots(frame, &materialized), pipelines);
@@ -1039,7 +1039,7 @@ fn apply_image(
             sync(source3, None);
         }
     }
-    let resolve_started = std::time::Instant::now();
+    let resolve_started = yu_log::clock::Instant::now();
     let source = resolve_source(
         ctx,
         frame,
@@ -1152,7 +1152,7 @@ fn apply_image(
     }
     let source_dims = (source.width, source.height, source.tex.id);
     let cpu_before = surfaces.stats().cpu_fallbacks;
-    let op_started = std::time::Instant::now();
+    let op_started = yu_log::clock::Instant::now();
     apply_image_pixels(
         ctx, frame, layers, textures, gpu, pipelines, targets, surfaces, contents, bases, writes,
         merge_patches, target, image, source, source2, source3, force_bilinear_scale, tuning,
@@ -3500,7 +3500,7 @@ fn content_cpu(
         let layer = layers.get(id).copied();
         match layer.map(|layer| &layer.texture) {
             Some(TextureRef::Asset(key)) => {
-                let t = std::time::Instant::now();
+                let t = yu_log::clock::Instant::now();
                 let texture = textures
                     .resolve(key)
                     .cloned()
@@ -3510,7 +3510,7 @@ fn content_cpu(
                 texture
             }
             Some(TextureRef::Movie { asset, frame }) => {
-                let t = std::time::Instant::now();
+                let t = yu_log::clock::Instant::now();
                 let texture = textures
                     .resolve_movie(asset, *frame)
                     .cloned()
@@ -3521,7 +3521,7 @@ fn content_cpu(
             }
             Some(TextureRef::SolidBlack1x1) => Texture::solid_black_1x1(),
             _ => {
-                let t = std::time::Instant::now();
+                let t = yu_log::clock::Instant::now();
                 let texture = read_back(ctx, content)?;
                 info.readback_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
                 info.readbacks = 1;
@@ -3529,7 +3529,7 @@ fn content_cpu(
             }
         }
     } else {
-        let t = std::time::Instant::now();
+        let t = yu_log::clock::Instant::now();
         let texture = read_back(ctx, content)?;
         info.readback_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
         info.readbacks = 1;
@@ -3863,7 +3863,7 @@ fn apply_text(
                 }
             }
         }
-        let cpu_started = std::time::Instant::now();
+        let cpu_started = yu_log::clock::Instant::now();
         let cpu_base: Result<Rc<Texture>, String> = if let Some(hit) =
             text.cached_base(&id, base_key)
         {

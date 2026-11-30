@@ -32,6 +32,11 @@ impl Vm {
                 if plan.indices.is_empty() {
                     match self.eval_window_raw(st, &cmd.windows[1])? {
                         Ok(rhs_i) => {
+                            if var.space == VarSpace::At
+                                && self.store.write_scalar_int_at_fast(var.id, code, rhs_i)
+                            {
+                                return Ok(StepOutcome::Continue);
+                            }
                             if self.store.write_scalar_int_op(var, code, rhs_i)? {
                                 return Ok(StepOutcome::Continue);
                             }
@@ -59,6 +64,13 @@ impl Vm {
                     if let Some(i0) = self.eval_index_int_fast(st, plan.indices[0])? {
                         match self.eval_window_raw(st, &cmd.windows[1])? {
                             Ok(rhs_i) => {
+                                if var.space == VarSpace::At
+                                    && self
+                                        .store
+                                        .write_array1_int_at_fast(var.id, i0, code, rhs_i)
+                                {
+                                    return Ok(StepOutcome::Continue);
+                                }
                                 if self.store.write_array_int_op(var, &[i0], code, rhs_i)? {
                                     return Ok(StepOutcome::Continue);
                                 }
@@ -90,6 +102,13 @@ impl Vm {
                     ) {
                         match self.eval_window_raw(st, &cmd.windows[1])? {
                             Ok(rhs_i) => {
+                                if var.space == VarSpace::At
+                                    && self
+                                        .store
+                                        .write_array2_int_at_fast(var.id, i0, i1, code, rhs_i)
+                                {
+                                    return Ok(StepOutcome::Continue);
+                                }
                                 if self.store.write_array_int_op(var, &[i0, i1], code, rhs_i)? {
                                     return Ok(StepOutcome::Continue);
                                 }
@@ -506,11 +525,19 @@ impl Vm {
                     let decl_target = plan.var;
                     match cmd.windows.get(1) {
                         None => {
-                            self.store.reset_declared_scalar_int(decl_target, 0);
+                            if decl_target.space == VarSpace::At {
+                                self.store.reset_declared_scalar_int_at(decl_target.id, 0);
+                            } else {
+                                self.store.reset_declared_scalar_int(decl_target, 0);
+                            }
                             return Ok(StepOutcome::Continue);
                         }
                         Some(w) if w.payload.is_empty() => {
-                            self.store.reset_declared_scalar_int(decl_target, 0);
+                            if decl_target.space == VarSpace::At {
+                                self.store.reset_declared_scalar_int_at(decl_target.id, 0);
+                            } else {
+                                self.store.reset_declared_scalar_int(decl_target, 0);
+                            }
                             return Ok(StepOutcome::Continue);
                         }
                         Some(w) => {
@@ -520,7 +547,13 @@ impl Vm {
                             if !string_array_ref {
                                 match self.eval_window_raw(st, w)? {
                                     Ok(init_i) => {
-                                        self.store.reset_declared_scalar_int(decl_target, init_i);
+                                        if decl_target.space == VarSpace::At {
+                                            self.store
+                                                .reset_declared_scalar_int_at(decl_target.id, init_i);
+                                        } else {
+                                            self.store
+                                                .reset_declared_scalar_int(decl_target, init_i);
+                                        }
                                         return Ok(StepOutcome::Continue);
                                     }
                                     Err(init) => {

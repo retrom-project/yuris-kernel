@@ -432,6 +432,9 @@ pub trait GraphicsHost {
     fn restore_layer(&mut self, _id: &[u8], _image: &CapturedImage) -> Result<bool, Diag> {
         Ok(false)
     }
+
+    /// 取走刚由 `CG[FILE]` 登记、尚未发远程预取的资产键提示(默认空操作)。
+    fn take_prefetch_hints(&mut self, _out: &mut Vec<Vec<u8>>) {}
 }
 
 /// 影片画面在**窗口坐标系**下的位置与尺寸(官方 `0x801764..0x801770`)。

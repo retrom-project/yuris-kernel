@@ -8,7 +8,6 @@ license.workspace = true
 log = "0.4"
 bytemuck = { version = "1.25", features = ["derive"] }
 pollster = "0.4"
-wgpu = "30.0.1"
 # DeviceOptions::display(GLES 上屏必需)。
 raw-window-handle = "0.6"
 yu-backend-soft = { path = "../soft" }
@@ -18,6 +17,12 @@ yu-gfx = { path = "../../yu-gfx" }
 yu-log = { path = "../../yu-log" }
 # #74:存活层集合用 FxHashSet(借用 ID,零克隆)。
 rustc-hash = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+wgpu = "30.0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "webgl"] }
 
 [dev-dependencies]
 sha2 = "0.10"

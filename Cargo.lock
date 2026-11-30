@@ -4357,7 +4357,11 @@ version = "0.5.6"
 dependencies = [
  "js-sys",
  "log",
+ "pollster",
  "wasm-bindgen",
+ "web-sys",
+ "wgpu",
+ "yu-backend-wgpu",
  "yu-engine",
  "yu-log",
  "yu-platform-input",
