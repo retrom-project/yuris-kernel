@@ -32,6 +32,11 @@
 #include <libswscale/swscale.h>
 
 #define YE_ERR_LEN 256
+/* 读前队列包数上限:样本里音频包与当前解复用位置的最大间隔约 100 包
+ * (ASF 把一段视频包排在音频包之前),384 足够覆盖;超出说明真的追不上。 */
+#define YE_PKTQ_MAX 384
+/* 读前队列字节上限(压缩包;关键帧可达数百 KB)。 */
+#define YE_QUEUED_BYTES (32 * 1024 * 1024)
 
 typedef struct YeMovie {
     AVFormatContext *fmt;
@@ -48,6 +53,14 @@ typedef struct YeMovie {
     int have_video_base;
     int64_t video_frames;
 
+    /*
+     * 音频时间轴起点(秒)。音/视频各自归一到自己的 `AVStream.start_time`,
+     * 保留两轨在容器里的相对偏移(ASF 常见音频首帧晚于视频几十毫秒;
+     * 若按"首帧 PTS"归一,这段偏移会被抹掉,音画整体错开)。
+     */
+    double audio_base;
+    int have_audio_base;
+
     struct SwsContext *sws;
     int sws_w;
     int sws_h;
@@ -61,15 +74,28 @@ typedef struct YeMovie {
     int audio_present;
     int audio_ready;
     char audio_err[YE_ERR_LEN];
+    /* 逐轨选轨摘要(给 Rust 侧打日志用;只写一次,open 时定稿)。 */
+    char audio_tracks[YE_ERR_LEN * 2];
     /* 影片临时文件路径:音频轨预解码验证要另开一个 AVFormatContext。 */
     char *path;
 
-    AVPacket *pending;
-    int pending_stream;
-    int pending_valid;
+    /*
+     * 解复用读前队列(ffplay 的 packet_queue 简化版)。
+     *
+     * 旧实现只有一个 `pending` 槽:某个流的解码器 EAGAIN 时,后面的包
+     * 全部读不出来。实测样本的音频包排在 111 个视频包之后,而视频解码器
+     * 被 3 帧 RGBA 队列背压卡住 —— 音频要等视频队列先消化,开播 1.8s
+     * 才有第一块 PCM。这里改成**按解复用顺序的单队列**:每个包都读进来,
+     * 能送的解码器立刻送(跨流可以乱序,同一流内保持顺序),送不进的留在
+     * 队列里。音频不再被视频背压堵住。
+     */
+    AVPacket *q[YE_PKTQ_MAX];
+    int q_len;
+    int64_t queued_bytes;
 
     int demux_eof;
-    int flush_sent;
+    int vflush_sent;
+    int aflush_sent;
     int video_eof;
     int audio_eof;
 
@@ -79,6 +105,22 @@ typedef struct YeMovie {
     double duration;
 
     int64_t send_errors;
+
+    /*
+     * 音频输出缓冲:**由 shim 持有,按 swr 实际需要的尺寸分配**。
+     *
+     * 这是 FFmpeg 的标准用法(`swr_get_out_samples()` → `av_samples_alloc()`
+     * → `swr_convert()`),mpv/VLC/ffplay 都是这个流程。旧实现反过来:
+     * 由调用方传一个**写死的容量**,shim 拿 `max_i16 > cap_i16` 判超限并
+     * `av_frame_free` 丢弃已经解码出来的帧 —— 那帧已从解码器取走,丢了就
+     * 永久消失。issue #5 的「96 秒零音频」就是这么来的(见 ye_movie_audio
+     * 里的算式说明)。
+     *
+     * 只增不减:`av_realloc` 到「本次需要」与「已有容量」的较大者,稳态
+     * 零分配。指针在下次调用前保持有效,调用方必须**立即拷贝**。
+     */
+    short *abuf;
+    int abuf_cap_i16;
 } YeMovie;
 
 void ye_movie_close(YeMovie *m);
@@ -190,6 +232,10 @@ static int ye_open_audio_stream(YeMovie *m, int index, char *err, int err_len)
     m->actx = ctx;
     m->swr = swr;
     m->atb = stream->time_base;
+    if (stream->start_time != AV_NOPTS_VALUE) {
+        m->audio_base = (double)stream->start_time * av_q2d(m->atb);
+        m->have_audio_base = 1;
+    }
     m->out_rate = ctx->sample_rate;
     m->out_channels = 2;
     m->audio_codec = avcodec_get_name(stream->codecpar->codec_id);
@@ -333,7 +379,6 @@ YeMovie *ye_movie_open(const char *path, char *err, int err_len)
     }
     m->video_stream = -1;
     m->audio_stream = -1;
-    m->pending_stream = -1;
     m->path = av_strdup(path);
 
     int ret = avformat_open_input(&m->fmt, path, NULL, NULL);
@@ -364,6 +409,11 @@ YeMovie *ye_movie_open(const char *path, char *err, int err_len)
     }
     AVStream *vstream = m->fmt->streams[m->video_stream];
     m->vtb = vstream->time_base;
+    /* 优先用容器声明的起点;未知时退回首帧 PTS(见 ye_movie_video)。 */
+    if (vstream->start_time != AV_NOPTS_VALUE) {
+        m->video_base = (double)vstream->start_time * av_q2d(m->vtb);
+        m->have_video_base = 1;
+    }
     m->width = vstream->codecpar->width;
     m->height = vstream->codecpar->height;
     if (m->width <= 0 || m->height <= 0) {
@@ -407,13 +457,36 @@ YeMovie *ye_movie_open(const char *path, char *err, int err_len)
             candidates[candidate_count++] = (int)i;
         }
         // 逐轨预解码 + 打开,第一条真能出样本的轨才算数。
+        // 同时把**每一轨**的结论记进 `audio_tracks`:issue #5 里"有音轨但
+        // 没声音"之所以查不出来,就是因为只知道"某条轨失败了",不知道
+        // 是第几轨、什么编码、失败在哪一步。
+        size_t used = 0;
+        m->audio_tracks[0] = '\0';
         for (int c = 0; c < candidate_count && !m->audio_ready; c++) {
             int idx = candidates[c];
             char pre_err[YE_ERR_LEN] = { 0 };
             char open_err[YE_ERR_LEN] = { 0 };
+            // 轨号 + 编码名,无论成败都写进去。
+            int wrote = snprintf(m->audio_tracks + used,
+                                 sizeof(m->audio_tracks) - used,
+                                 "%s#%d/%s", used ? " " : "", idx,
+                                 avcodec_get_name(m->fmt->streams[idx]->codecpar->codec_id));
+            if (wrote > 0) {
+                used += (size_t)wrote;
+                if (used >= sizeof(m->audio_tracks)) {
+                    used = sizeof(m->audio_tracks) - 1;
+                }
+            }
             if (!ye_audio_preflight(m->path, idx, pre_err, sizeof(pre_err))) {
                 if (!m->audio_err[0]) {
                     snprintf(m->audio_err, sizeof(m->audio_err), "轨%d: %s", idx, pre_err);
+                }
+                wrote = snprintf(m->audio_tracks + used,
+                                 sizeof(m->audio_tracks) - used, "=preflight-fail");
+                if (wrote > 0) {
+                    used = (used + (size_t)wrote < sizeof(m->audio_tracks))
+                               ? used + (size_t)wrote
+                               : sizeof(m->audio_tracks) - 1;
                 }
                 continue;
             }
@@ -421,17 +494,27 @@ YeMovie *ye_movie_open(const char *path, char *err, int err_len)
                 if (!m->audio_err[0]) {
                     snprintf(m->audio_err, sizeof(m->audio_err), "轨%d: %s", idx, open_err);
                 }
+                wrote = snprintf(m->audio_tracks + used,
+                                 sizeof(m->audio_tracks) - used, "=open-fail");
+                if (wrote > 0) {
+                    used = (used + (size_t)wrote < sizeof(m->audio_tracks))
+                               ? used + (size_t)wrote
+                               : sizeof(m->audio_tracks) - 1;
+                }
+                continue;
+            }
+            wrote = snprintf(m->audio_tracks + used,
+                             sizeof(m->audio_tracks) - used, "=ok");
+            if (wrote > 0) {
+                used = (used + (size_t)wrote < sizeof(m->audio_tracks))
+                           ? used + (size_t)wrote
+                           : sizeof(m->audio_tracks) - 1;
             }
         }
+        m->audio_tracks[sizeof(m->audio_tracks) - 1] = '\0';
         if (m->audio_present && !m->audio_ready && !m->audio_err[0]) {
             snprintf(m->audio_err, sizeof(m->audio_err), "音频轨存在但均不可用");
         }
-    }
-    m->pending = av_packet_alloc();
-    if (!m->pending) {
-        ye_set_err(err, err_len, "内存不足(影片包缓冲)", 0);
-        ye_movie_close(m);
-        return NULL;
     }
     return m;
 }
@@ -441,9 +524,11 @@ void ye_movie_close(YeMovie *m)
     if (!m) {
         return;
     }
-    if (m->pending) {
-        av_packet_free(&m->pending);
+    for (int i = 0; i < m->q_len; i++) {
+        av_packet_free(&m->q[i]);
     }
+    m->q_len = 0;
+    av_freep(&m->abuf);
     sws_freeContext(m->sws);
     swr_free(&m->swr);
     avcodec_free_context(&m->vctx);
@@ -466,46 +551,94 @@ static int ye_send(YeMovie *m, AVPacket *pkt, int stream)
     return 0;
 }
 
+/*
+ * 冲刷解码器(送 NULL 包)。
+ *
+ * 解码器可能仍处于 EAGAIN(内部缓冲满):此时 NULL 送不进去,必须等
+ * 调用方把输出排空后重试,不能假装已冲刷(否则尾帧丢失)。
+ */
 static void ye_flush_codecs(YeMovie *m)
 {
-    if (m->flush_sent) {
-        return;
+    if (!m->vctx) {
+        m->vflush_sent = 1;
     }
-    m->flush_sent = 1;
-    if (m->vctx) {
-        avcodec_send_packet(m->vctx, NULL);
+    if (!m->actx) {
+        m->aflush_sent = 1;
     }
-    if (m->actx) {
-        avcodec_send_packet(m->actx, NULL);
+    if (m->vctx && !m->vflush_sent) {
+        if (avcodec_send_packet(m->vctx, NULL) != AVERROR(EAGAIN)) {
+            m->vflush_sent = 1;
+        }
+    }
+    if (m->actx && !m->aflush_sent) {
+        if (avcodec_send_packet(m->actx, NULL) != AVERROR(EAGAIN)) {
+            m->aflush_sent = 1;
+        }
     }
 }
 
 /*
- * 读一个包并交给对应解码器。
- * 返回:1 = 有进展;0 = 解码器暂时不收(调用方先排空输出);-1 = 解复用结束;
- *       -2 = 致命错误。
+ * 喂包:先把读前队列里**能送的包**送进各自解码器(跨流可乱序,同一流
+ * 内保持顺序),再读一个新包入队。
+ *
+ * 返回:1 = 有进展;0 = 两个解码器都暂不收(调用方先排空输出);
+ *       -1 = 解复用结束且队列已清空、冲刷已发出;-2 = 致命错误。
  */
 int ye_movie_feed(YeMovie *m)
 {
     if (!m) {
         return -2;
     }
-    if (m->demux_eof) {
-        return -1;
-    }
-    if (m->pending_valid) {
-        int ret = ye_send(m, m->pending, m->pending_stream);
-        if (ret == AVERROR(EAGAIN)) {
-            return 0;
+    int progress = 0;
+    int blocked_v = 0;
+    int blocked_a = 0;
+
+    // 1) 送所有能送的包。同一流一旦 EAGAIN,后面的同流包也不能送(保序)。
+    for (int i = 0; i < m->q_len; ) {
+        AVPacket *pkt = m->q[i];
+        int stream = pkt->stream_index;
+        if ((stream == m->video_stream && blocked_v) ||
+            (stream == m->audio_stream && blocked_a)) {
+            i++;
+            continue;
         }
-        av_packet_unref(m->pending);
-        m->pending_valid = 0;
+        int ret = ye_send(m, pkt, stream);
+        if (ret == AVERROR(EAGAIN)) {
+            if (stream == m->video_stream) {
+                blocked_v = 1;
+            } else {
+                blocked_a = 1;
+            }
+            i++;
+            continue;
+        }
         if (ret < 0) {
+            // 单个坏包不至于让整片失败;记数后继续。
             m->send_errors++;
         }
-        return 1;
+        m->queued_bytes -= pkt->size;
+        av_packet_free(&pkt);
+        memmove(&m->q[i], &m->q[i + 1],
+                (size_t)(m->q_len - i - 1) * sizeof(AVPacket *));
+        m->q_len--;
+        progress = 1;
     }
 
+    // 2) 解复用结束:队列清空后冲刷;冲刷完成才报 -1。
+    if (m->demux_eof) {
+        if (m->q_len == 0) {
+            ye_flush_codecs(m);
+            if (m->vflush_sent && m->aflush_sent) {
+                return -1;
+            }
+        }
+        return progress ? 1 : 0;
+    }
+
+    // 3) 读新包(队列有空间才读)。
+    if (m->q_len >= YE_PKTQ_MAX || m->queued_bytes > YE_QUEUED_BYTES) {
+        return progress ? 1 : 0;
+    }
     AVPacket *pkt = av_packet_alloc();
     if (!pkt) {
         return -2;
@@ -513,33 +646,26 @@ int ye_movie_feed(YeMovie *m)
     int ret = av_read_frame(m->fmt, pkt);
     if (ret == AVERROR_EOF) {
         m->demux_eof = 1;
-        ye_flush_codecs(m);
         av_packet_free(&pkt);
-        return -1;
+        if (m->q_len == 0) {
+            ye_flush_codecs(m);
+            if (m->vflush_sent && m->aflush_sent) {
+                return -1;
+            }
+        }
+        return progress ? 1 : 0;
     }
     if (ret < 0) {
         av_packet_free(&pkt);
         return -2;
     }
-    int stream = pkt->stream_index;
-    if (stream != m->video_stream && stream != m->audio_stream) {
+    if (pkt->stream_index != m->video_stream &&
+        pkt->stream_index != m->audio_stream) {
         av_packet_free(&pkt);
         return 1;
     }
-    ret = ye_send(m, pkt, stream);
-    if (ret == AVERROR(EAGAIN)) {
-        // 解码器输出未排空:把包挂起,下一 tick 重试(不能丢)。
-        av_packet_move_ref(m->pending, pkt);
-        m->pending_stream = stream;
-        m->pending_valid = 1;
-        av_packet_free(&pkt);
-        return 0;
-    }
-    if (ret < 0) {
-        // 单个坏包不至于让整片失败;记数后继续。
-        m->send_errors++;
-    }
-    av_packet_free(&pkt);
+    m->q[m->q_len++] = pkt;
+    m->queued_bytes += pkt->size;
     return 1;
 }
 
@@ -641,7 +767,29 @@ int ye_movie_video(YeMovie *m, unsigned char *rgba, int rgba_cap,
  * 取一帧音频并转成交错 s16 立体声。
  * 返回:>0 = 写入的 i16 个数;0 = 暂无输出;-1 = 音频结束;-2 = 错误。
  */
-int ye_movie_audio(YeMovie *m, short *out, int cap_i16, double *out_pts)
+/*
+ * 取一帧音频并转成交错 s16 立体声。
+ *
+ * 返回:>0 = 写入 `*out` 的 i16 个数;0 = 暂无输出;-1 = 音频结束;-2 = 错误。
+ *
+ * # 缓冲由本函数负责(FFmpeg 标准用法,2026-11-30,issue #5)
+ *
+ * `swr_get_out_samples()` 给出精确上界,据此 `av_realloc` 到「本次需要」与
+ * 「已有容量」的较大者 —— 只增不减,稳态零分配。
+ *
+ * 旧实现由调用方传固定 `cap_i16`,超限就 `av_frame_free` 丢弃**已经解码
+ * 出来**的帧(那帧已从 `avcodec_receive_frame` 取走,丢了永久消失)。
+ * 而那个容量是按「WMA 一包 ≤ 2048 帧」估的,对 48kHz WMA2 完全不够:
+ * 实测单帧 14336~30720 samples,需要 28672~61440 个 i16,旧 cap 只有
+ * 16384 → 绝大多数帧被丢 → 整片静音。
+ *
+ * 真机日志与该算式逐条吻合:两个样本(均为 WMA2 48kHz)分别交付 2048 帧
+ * 与 32768 帧 —— 前者等于该文件里唯一那个 2048-sample 帧,后者恰好等于
+ * 该文件里 4 个 8192-sample 帧之和。只有「小帧漏过」能解释这两个数。
+ *
+ * 现在没有「缓冲不够」这个失败态。
+ */
+int ye_movie_audio(YeMovie *m, short **out, int *out_i16, double *out_pts)
 {
     if (!m || m->audio_stream < 0 || !m->actx || !m->swr) {
         return -1;
@@ -668,19 +816,30 @@ int ye_movie_audio(YeMovie *m, short *out, int cap_i16, double *out_pts)
         return -2;
     }
 
+    /* `swr_get_out_samples()` 是**上界**(含重采样器内部延迟),
+     * 严格照它分配,就不会出现「算小了」的情况。 */
     int max_out = swr_get_out_samples(m->swr, frame->nb_samples);
     if (max_out < 0) {
         av_frame_free(&frame);
         return -2;
     }
-    int max_i16 = max_out * m->out_channels;
-    // cap_i16 由 Rust 侧给足(WMA 一包 ≤ 2048 帧 × 2);超出说明调用方
-    // 缓冲太小,直接丢弃本帧,避免跨调用残留半帧。
-    if (max_i16 > cap_i16) {
+    if (max_out == 0) {
+        /* 重采样器要攒够输入才吐数据:正常态,不是错误。 */
         av_frame_free(&frame);
-        return -2;
+        return 0;
     }
-    uint8_t *dst[1] = {(uint8_t *)out};
+    int need = max_out * m->out_channels;
+    if (need > m->abuf_cap_i16) {
+        short *grown = av_realloc(m->abuf, (size_t)need * sizeof(short));
+        if (!grown) {
+            /* OOM:这一帧只能丢(它已出队),但这是内存不足,不是容量估算错。 */
+            av_frame_free(&frame);
+            return -2;
+        }
+        m->abuf = grown;
+        m->abuf_cap_i16 = need;
+    }
+    uint8_t *dst[1] = {(uint8_t *)m->abuf};
     int got = swr_convert(m->swr, dst, max_out,
                           (const uint8_t *const *)frame->extended_data, frame->nb_samples);
     if (got < 0) {
@@ -689,9 +848,25 @@ int ye_movie_audio(YeMovie *m, short *out, int cap_i16, double *out_pts)
     }
     if (out_pts) {
         int64_t ts = frame->best_effort_timestamp;
-        *out_pts = ts == AV_NOPTS_VALUE ? 0.0 : (double)ts * av_q2d(m->atb);
+        double pts = ts == AV_NOPTS_VALUE ? 0.0 : (double)ts * av_q2d(m->atb);
+        /* 起点未知的容器:退回首帧 PTS(该片音频时间轴从 0 开始)。 */
+        if (!m->have_audio_base) {
+            m->audio_base = pts;
+            m->have_audio_base = 1;
+        }
+        pts -= m->audio_base;
+        *out_pts = pts < 0.0 ? 0.0 : pts;
     }
     av_frame_free(&frame);
+    if (got == 0) {
+        return 0;
+    }
+    if (out) {
+        *out = m->abuf;
+    }
+    if (out_i16) {
+        *out_i16 = got * m->out_channels;
+    }
     return got * m->out_channels;
 }
 
@@ -731,6 +906,24 @@ int ye_movie_audio_desc(const YeMovie *m, char *buf, int len)
     } else {
         snprintf(buf, (size_t)len, "none");
     }
+    buf[len - 1] = '\0';
+    return 0;
+}
+
+/*
+ * 逐轨选轨摘要:`#0/wmav2=ok #1/mp2=preflight-fail`。
+ * 没有音轨给空串;探到的每一轨都有一项(顺序 = 尝试顺序)。
+ */
+int ye_movie_audio_tracks(const YeMovie *m, char *buf, int len)
+{
+    if (!buf || len <= 0) {
+        return -1;
+    }
+    buf[0] = '\0';
+    if (!m) {
+        return -1;
+    }
+    snprintf(buf, (size_t)len, "%s", m->audio_tracks);
     buf[len - 1] = '\0';
     return 0;
 }
