@@ -173,10 +173,7 @@ impl Value {
     /// 不要用 [`Self::as_int`] 的 `unwrap_or(0)`,那会把浮点/字符串静默写成 0。
     #[must_use]
     pub fn to_int_lossy(&self) -> i64 {
-        match coerce_to(ElemType::Int, self) {
-            Value::Int(v) => v,
-            _ => 0,
-        }
+        coerce_int(self)
     }
 
     /// 官方「整数参数」的收口转换。
@@ -489,31 +486,139 @@ fn type_mix(op: &str, a: &Value, b: &Value) -> yu_log::Diag {
     )
 }
 
+/// Compact typed storage backing a [`VarSlot`].
+///
+/// Scalar integers are stored inline (`ScalarInt(i64)`) with zero heap allocation or indirection;
+/// integer arrays use 8-byte `i64` elements instead of 24-byte `Value` enums (3× denser cache).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SlotData {
+    ScalarInt(i64),
+    Int(Vec<i64>),
+    Float(Vec<f64>),
+    Str(Vec<Vec<u8>>),
+}
+
 /// 一个已声明变量槽:元素类型 + 各维长度 + 行主序数据。
 #[derive(Clone, Debug, PartialEq)]
 pub struct VarSlot {
     pub ty: ElemType,
     pub dims: Vec<usize>,
-    pub data: Vec<Value>,
+    pub(crate) storage: SlotData,
 }
 
 impl VarSlot {
     pub fn new(ty: ElemType, dims: &[usize], init: &Value) -> Self {
-        let n = element_count(dims);
-        // 引擎写路径:标量值填满整个数组(§3.10 结论一)。
-        let mut data = Vec::with_capacity(n);
-        for _ in 0..n {
-            data.push(coerce_to(ty, init));
-        }
+        let storage = match ty {
+            ElemType::Int if dims.is_empty() => SlotData::ScalarInt(coerce_int(init)),
+            ElemType::Int => SlotData::Int(vec![coerce_int(init); element_count(dims)]),
+            ElemType::Float => SlotData::Float(vec![coerce_float(init); element_count(dims)]),
+            ElemType::Str => SlotData::Str(vec![coerce_str(init); element_count(dims)]),
+        };
         Self {
             ty,
             dims: dims.to_vec(),
-            data,
+            storage,
         }
     }
 
+    #[inline(always)]
     pub fn is_scalar(&self) -> bool {
         self.dims.is_empty()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match &self.storage {
+            SlotData::ScalarInt(_) => 1,
+            SlotData::Int(v) => v.len(),
+            SlotData::Float(v) => v.len(),
+            SlotData::Str(v) => v.len(),
+        }
+    }
+
+    /// First element as a boxed `Value`, if non-empty.
+    pub fn first_value(&self) -> Option<Value> {
+        if self.len() == 0 {
+            None
+        } else {
+            Some(self.get_value(0))
+        }
+    }
+
+    /// Materialize boxed `Value` elements (used by save/snapshot serialization).
+    pub fn to_values(&self) -> Vec<Value> {
+        match &self.storage {
+            SlotData::ScalarInt(v) => vec![Value::Int(*v)],
+            SlotData::Int(v) => v.iter().copied().map(Value::Int).collect(),
+            SlotData::Float(v) => v.iter().copied().map(Value::Float).collect(),
+            SlotData::Str(v) => v.iter().cloned().map(Value::Str).collect(),
+        }
+    }
+
+    #[inline]
+    fn get_value(&self, flat: usize) -> Value {
+        match &self.storage {
+            SlotData::ScalarInt(v) => Value::Int(*v),
+            SlotData::Int(v) => Value::Int(v[flat]),
+            SlotData::Float(v) => Value::Float(v[flat]),
+            SlotData::Str(v) => Value::Str(v[flat].clone()),
+        }
+    }
+
+    #[inline]
+    fn set_value(&mut self, flat: usize, value: &Value) {
+        match &mut self.storage {
+            SlotData::ScalarInt(v) => *v = coerce_int(value),
+            SlotData::Int(v) => v[flat] = coerce_int(value),
+            SlotData::Float(v) => v[flat] = coerce_float(value),
+            SlotData::Str(v) => v[flat] = coerce_str(value),
+        }
+    }
+
+    #[inline]
+    fn set_value_owned(&mut self, flat: usize, value: Value) {
+        match &mut self.storage {
+            SlotData::ScalarInt(v) => *v = coerce_int(&value),
+            SlotData::Int(v) => v[flat] = coerce_int(&value),
+            SlotData::Float(v) => v[flat] = coerce_float(&value),
+            SlotData::Str(v) => v[flat] = coerce_str_owned(value),
+        }
+    }
+}
+
+#[inline]
+fn coerce_int(v: &Value) -> i64 {
+    match v {
+        Value::Int(i) => *i,
+        Value::Float(f) => trunc_f64_to_i64(*f),
+        Value::Str(s) => String::from_utf8_lossy(s).trim().parse::<i64>().unwrap_or(0),
+    }
+}
+
+#[inline]
+fn coerce_float(v: &Value) -> f64 {
+    match v {
+        Value::Int(i) => *i as f64,
+        Value::Float(f) => *f,
+        Value::Str(s) => String::from_utf8_lossy(s).trim().parse::<f64>().unwrap_or(0.0),
+    }
+}
+
+#[inline]
+fn coerce_str(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Str(s) => s.clone(),
+        Value::Int(i) => i.to_string().into_bytes(),
+        Value::Float(f) => format!("{f:.6}").into_bytes(),
+    }
+}
+
+#[inline]
+fn coerce_str_owned(v: Value) -> Vec<u8> {
+    match v {
+        Value::Str(s) => s,
+        Value::Int(i) => i.to_string().into_bytes(),
+        Value::Float(f) => format!("{f:.6}").into_bytes(),
     }
 }
 
@@ -529,50 +634,6 @@ fn trunc_f64_to_i64(f: f64) -> i64 {
         f as i64
     } else {
         i64::MIN
-    }
-}
-
-fn coerce_to(ty: ElemType, v: &Value) -> Value {
-    match (ty, v) {
-        (ElemType::Int, Value::Int(i)) => Value::Int(*i),
-        (ElemType::Int, Value::Float(f)) => Value::Int(trunc_f64_to_i64(*f)),
-        (ElemType::Int, Value::Str(s)) => {
-            let t = String::from_utf8_lossy(s);
-            Value::Int(t.trim().parse::<i64>().unwrap_or(0))
-        }
-        (ElemType::Float, Value::Int(i)) => Value::Float(*i as f64),
-        (ElemType::Float, Value::Float(f)) => Value::Float(*f),
-        (ElemType::Float, Value::Str(s)) => {
-            let t = String::from_utf8_lossy(s);
-            Value::Float(t.trim().parse::<f64>().unwrap_or(0.0))
-        }
-        (ElemType::Str, Value::Str(s)) => Value::Str(s.clone()),
-        (ElemType::Str, Value::Int(i)) => Value::Str(i.to_string().into_bytes()),
-        (ElemType::Str, Value::Float(f)) => Value::Str(format!("{f:.6}").into_bytes()),
-    }
-}
-
-/// [`coerce_to`] 的所有权版:与它逐分支同语义,串槽且值已是 `Str` 时
-/// 直接搬走字节(不复制)。`write_owned` 专用。
-fn coerce_to_owned(ty: ElemType, v: Value) -> Value {
-    match (ty, v) {
-        (ElemType::Int, Value::Int(i)) => Value::Int(i),
-        (ElemType::Int, Value::Float(f)) => Value::Int(trunc_f64_to_i64(f)),
-        (ElemType::Int, Value::Str(s)) => {
-            let t = String::from_utf8_lossy(&s);
-            // 缺省: 不可解析的数字串按 0(与 coerce_to 同语义)。
-            Value::Int(t.trim().parse::<i64>().unwrap_or(0))
-        }
-        (ElemType::Float, Value::Int(i)) => Value::Float(i as f64),
-        (ElemType::Float, Value::Float(f)) => Value::Float(f),
-        (ElemType::Float, Value::Str(s)) => {
-            let t = String::from_utf8_lossy(&s);
-            // 缺省: 不可解析的数字串按 0.0(与 coerce_to 同语义)。
-            Value::Float(t.trim().parse::<f64>().unwrap_or(0.0))
-        }
-        (ElemType::Str, Value::Str(s)) => Value::Str(s),
-        (ElemType::Str, Value::Int(i)) => Value::Str(i.to_string().into_bytes()),
-        (ElemType::Str, Value::Float(f)) => Value::Str(format!("{f:.6}").into_bytes()),
     }
 }
 
@@ -735,8 +796,8 @@ pub fn linear_offset_prefix_for(
 /// ERIS 实测到 4596 项 × 8 字节 = 37 KB。
 #[derive(Clone, Debug, Default)]
 pub struct VariableStore {
-    /// 直接索引区(按 space 分表,下标 = id)。
-    dense: [Vec<Option<Box<VarSlot>>>; 2],
+    /// Direct unboxed slot array (index 0 = numeric `@`, index 1 = string `$`).
+    dense: [Vec<Option<VarSlot>>; 2],
     /// `id >= DENSE_CAP` 的兜底(当前不可达,见类型文档)。
     overflow: rustc_hash::FxHashMap<(VarSpace, u16), VarSlot>,
     /// 每次可观察状态变化 +1。`VARACT[INIT]` 的“同掩码且期间无写入”
@@ -755,7 +816,7 @@ const DENSE_CAP: usize = u16::MAX as usize + 1;
 /// `LegacyNum`/`LegacyStr` 只是**编码前缀**不同,正常路径已由
 /// `canonical_var` 归一;这里再折叠一次,保证任何调用顺序都不会把同一个
 /// 变量分裂成两个槽。
-#[inline]
+#[inline(always)]
 fn dense_index(space: VarSpace) -> usize {
     match space {
         VarSpace::Dollar | VarSpace::LegacyStr => 1,
@@ -768,7 +829,7 @@ impl VariableStore {
         Self::default()
     }
 
-    #[inline]
+    #[inline(always)]
     fn cell(&self, r: VarRef) -> Option<&VarSlot> {
         let index = usize::from(r.id);
         if index >= DENSE_CAP {
@@ -776,10 +837,10 @@ impl VariableStore {
         }
         self.dense[dense_index(r.space)]
             .get(index)
-            .and_then(Option::as_deref)
+            .and_then(Option::as_ref)
     }
 
-    #[inline]
+    #[inline(always)]
     fn cell_mut(&mut self, r: VarRef) -> Option<&mut VarSlot> {
         let index = usize::from(r.id);
         if index >= DENSE_CAP {
@@ -787,23 +848,34 @@ impl VariableStore {
         }
         self.dense[dense_index(r.space)]
             .get_mut(index)
-            .and_then(Option::as_deref_mut)
+            .and_then(Option::as_mut)
     }
 
     pub fn is_declared(&self, r: VarRef) -> bool {
         self.cell(r).is_some()
     }
 
+    /// Zero-indirection scalar integer read for `@id` (numeric space).
+    #[inline(always)]
+    pub fn scalar_int_at(&self, id: u16) -> Option<i64> {
+        match self.dense[0].get(usize::from(id)) {
+            Some(Some(VarSlot {
+                storage: SlotData::ScalarInt(v),
+                ..
+            })) => Some(*v),
+            _ => None,
+        }
+    }
+
     /// 标量整数快速读取(表达式热路径):非标量/非 INT 返回 `None`,
     /// 调用方回退到通用 [`Self::read`](保持类型与错误语义)。
-    #[inline]
+    #[inline(always)]
     pub fn scalar_int(&self, r: VarRef) -> Option<i64> {
-        let slot = self.cell(r)?;
-        if !slot.is_scalar() {
-            return None;
-        }
-        match slot.data.first() {
-            Some(Value::Int(v)) => Some(*v),
+        match self.cell(r)? {
+            VarSlot {
+                storage: SlotData::ScalarInt(v),
+                ..
+            } => Some(*v),
             _ => None,
         }
     }
@@ -862,7 +934,7 @@ impl VariableStore {
             if table.len() <= index {
                 table.resize_with(index + 1, || None);
             }
-            table[index] = Some(Box::new(slot));
+            table[index] = Some(slot);
         }
         self.bump();
     }
@@ -875,14 +947,30 @@ impl VariableStore {
     pub fn reset_declared(&mut self, r: VarRef, ty: ElemType, dims: &[usize], init: &Value) {
         if let Some(slot) = self.cell_mut(r) {
             if slot.ty == ty && slot.dims.as_slice() == dims {
-                for value in &mut slot.data {
-                    *value = coerce_to(ty, init);
+                match &mut slot.storage {
+                    SlotData::ScalarInt(v) => *v = coerce_int(init),
+                    SlotData::Int(v) => v.fill(coerce_int(init)),
+                    SlotData::Float(v) => v.fill(coerce_float(init)),
+                    SlotData::Str(v) => v.fill(coerce_str(init)),
                 }
                 self.bump();
                 return;
             }
         }
         self.declare(r, ty, dims, init);
+    }
+
+    /// Fast scalar integer declaration/reset: direct inline `i64` store with zero allocation.
+    #[inline(always)]
+    pub fn reset_declared_scalar_int(&mut self, r: VarRef, init: i64) {
+        if let Some(slot) = self.cell_mut(r) {
+            if let SlotData::ScalarInt(v) = &mut slot.storage {
+                *v = init;
+                self.bump();
+                return;
+            }
+        }
+        self.declare(r, ElemType::Int, &[], &Value::Int(init));
     }
 
     /// 可观察状态代号(写入/声明/删除/改长度都会改变它)。
@@ -928,8 +1016,12 @@ impl VariableStore {
         if new_len == old {
             return Ok(());
         }
-        let ty = slot.ty;
-        slot.data.resize(new_len, ty.default_value());
+        match &mut slot.storage {
+            SlotData::Int(v) => v.resize(new_len, 0),
+            SlotData::Float(v) => v.resize(new_len, 0.0),
+            SlotData::Str(v) => v.resize(new_len, Vec::new()),
+            SlotData::ScalarInt(_) => unreachable!("1D array cannot use ScalarInt"),
+        }
         slot.dims[0] = new_len;
         self.bump();
         Ok(())
@@ -959,12 +1051,35 @@ impl VariableStore {
         let n = slot.dims[0];
         if n > 0 {
             let p = pos.min(n - 1);
-            if push {
-                slot.data[p..n].rotate_right(1);
-                slot.data[p] = slot.ty.default_value();
-            } else {
-                slot.data[p..n].rotate_left(1);
-                slot.data[n - 1] = slot.ty.default_value();
+            match &mut slot.storage {
+                SlotData::Int(v) => {
+                    if push {
+                        v[p..n].rotate_right(1);
+                        v[p] = 0;
+                    } else {
+                        v[p..n].rotate_left(1);
+                        v[n - 1] = 0;
+                    }
+                }
+                SlotData::Float(v) => {
+                    if push {
+                        v[p..n].rotate_right(1);
+                        v[p] = 0.0;
+                    } else {
+                        v[p..n].rotate_left(1);
+                        v[n - 1] = 0.0;
+                    }
+                }
+                SlotData::Str(v) => {
+                    if push {
+                        v[p..n].rotate_right(1);
+                        v[p].clear();
+                    } else {
+                        v[p..n].rotate_left(1);
+                        v[n - 1].clear();
+                    }
+                }
+                SlotData::ScalarInt(_) => unreachable!("1D array cannot use ScalarInt"),
             }
         }
         self.bump();
@@ -985,7 +1100,7 @@ impl VariableStore {
             self.overflow.remove(&(r.space, r.id))
         } else {
             let table = &mut self.dense[dense_index(r.space)];
-            table.get_mut(index).and_then(Option::take).map(|b| *b)
+            table.get_mut(index).and_then(Option::take)
         };
         if removed.is_some() {
             self.bump();
@@ -994,19 +1109,218 @@ impl VariableStore {
     }
 
     /// 数组元素的物理下标。空下标 = 全 0;v555 允许前缀下标。
+    #[inline]
     fn flat_offset(
         partial_index: bool,
         r: VarRef,
         dims: &[usize],
         indices: &[i64],
     ) -> Result<usize, yu_log::Diag> {
+        if dims.len() == 1 && indices.len() == 1 {
+            let idx = indices[0];
+            if idx >= 0 && (idx as usize) < dims[0] {
+                return Ok(idx as usize);
+            }
+        } else if dims.len() == 2 && indices.len() == 2 {
+            let i0 = indices[0];
+            let i1 = indices[1];
+            if i0 >= 0 && i1 >= 0 && (i0 as usize) < dims[0] && (i1 as usize) < dims[1] {
+                return Ok((i0 as usize) * dims[1] + (i1 as usize));
+            }
+        }
         if indices.is_empty() {
+            if dims.iter().all(|&d| d > 0) {
+                return Ok(0);
+            }
             let zeros: smallvec::SmallVec<[i64; 4]> = smallvec::smallvec![0i64; dims.len()];
             linear_offset_for(Some(r), dims, &zeros)
         } else if partial_index && indices.len() < dims.len() {
             linear_offset_prefix_for(Some(r), dims, indices)
         } else {
             linear_offset_for(Some(r), dims, indices)
+        }
+    }
+
+    /// Fast integer element read (scalar or array): direct `i64` access with zero `Value` boxing.
+    /// Returns `Ok(None)` for non-`Int` slots so callers fall back to [`Self::read`].
+    #[inline(always)]
+    pub fn read_int(&self, r: VarRef, indices: &[i64]) -> Result<Option<i64>, yu_log::Diag> {
+        let slot = self.cell(r).ok_or_else(|| {
+            diag::fatal(
+                code::rt::VAR_UNDECLARED,
+                Boundary::Script,
+                format!(
+                    "读取未声明变量 {}(引擎错误「変数を初期化しないで使用しようとしました。」;                     声明来自工程 ysv/声明命令)",
+                    r.display()
+                ),
+            )
+        })?;
+        match &slot.storage {
+            SlotData::ScalarInt(v) if indices.is_empty() => Ok(Some(*v)),
+            SlotData::ScalarInt(_) => {
+                // Non-empty indices on scalar: let flat_offset produce the exact shape error.
+                let _ = Self::flat_offset(self.partial_index, r, &slot.dims, indices)?;
+                unreachable!()
+            }
+            SlotData::Int(v) => {
+                let flat = Self::flat_offset(self.partial_index, r, &slot.dims, indices)?;
+                Ok(Some(v[flat]))
+            }
+            SlotData::Float(_) | SlotData::Str(_) => Ok(None),
+        }
+    }
+
+    /// Zero-copy string element borrow (scalar or array): avoids cloning multi-KB `Vec<u8>`
+    /// strings in `VARINFO`/`VARACT` hot loops. Returns `Ok(None)` for non-`Str` slots.
+    #[inline]
+    pub fn read_str(&self, r: VarRef, indices: &[i64]) -> Result<Option<&[u8]>, yu_log::Diag> {
+        let slot = self.cell(r).ok_or_else(|| {
+            diag::fatal(
+                code::rt::VAR_UNDECLARED,
+                Boundary::Script,
+                format!(
+                    "读取未声明变量 {}(引擎错误「変数を初期化しないで使用しようとしました。」; 声明来自工程 ysv/声明命令)",
+                    r.display()
+                ),
+            )
+        })?;
+        let SlotData::Str(v) = &slot.storage else {
+            return Ok(None);
+        };
+        let flat = if slot.is_scalar() && indices.is_empty() {
+            0
+        } else {
+            Self::flat_offset(self.partial_index, r, &slot.dims, indices)?
+        };
+        Ok(v.get(flat).map(Vec::as_slice))
+    }
+
+    #[inline(always)]
+    fn apply_int_op(cur: i64, code: u8, rhs: i64) -> i64 {
+        match code {
+            0 => rhs,
+            1 => cur.wrapping_add(rhs),
+            2 => cur.wrapping_sub(rhs),
+            3 => cur.wrapping_mul(rhs),
+            6 => cur & rhs,
+            7 => cur | rhs,
+            8 => cur ^ rhs,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Fast path for scalar integer `LET` (`=`, `+=`, `-=`, `*=`, `&=`, `|=`, `^=`).
+    /// Returns `Ok(false)` if the slot is non-scalar, non-Int, or the op code is `/` / `%`,
+    /// letting callers fall back to [`Self::write_int_op`]/[`Self::write_owned`].
+    #[inline(always)]
+    pub fn write_scalar_int_op(
+        &mut self,
+        r: VarRef,
+        code: u8,
+        rhs: i64,
+    ) -> Result<bool, yu_log::Diag> {
+        if !matches!(code, 0 | 1 | 2 | 3 | 6 | 7 | 8) {
+            return Ok(false);
+        }
+        let slot = self.cell_mut(r).ok_or_else(|| {
+            diag::fatal(
+                code::rt::VAR_UNDECLARED,
+                Boundary::Script,
+                format!(
+                    "写入未声明变量 {}(引擎同族错误;脚本先声明或用工程 ysv 初值)",
+                    r.display()
+                ),
+            )
+        })?;
+        let SlotData::ScalarInt(cur) = &mut slot.storage else {
+            return Ok(false);
+        };
+        *cur = Self::apply_int_op(*cur, code, rhs);
+        self.bump();
+        Ok(true)
+    }
+
+    /// Fast 1D/2D/N-D integer array write/compound-assign without `Value` allocation.
+    #[inline(always)]
+    pub fn write_array_int_op(
+        &mut self,
+        r: VarRef,
+        indices: &[i64],
+        code: u8,
+        rhs: i64,
+    ) -> Result<bool, yu_log::Diag> {
+        if !matches!(code, 0 | 1 | 2 | 3 | 6 | 7 | 8) {
+            return Ok(false);
+        }
+        let partial = self.partial_index;
+        let slot = self.cell_mut(r).ok_or_else(|| {
+            diag::fatal(
+                code::rt::VAR_UNDECLARED,
+                Boundary::Script,
+                format!(
+                    "写入未声明变量 {}(引擎同族错误;脚本先声明或用工程 ysv 初值)",
+                    r.display()
+                ),
+            )
+        })?;
+        match &mut slot.storage {
+            SlotData::Int(v) => {
+                let flat = Self::flat_offset(partial, r, &slot.dims, indices)?;
+                v[flat] = Self::apply_int_op(v[flat], code, rhs);
+                self.bump();
+                Ok(true)
+            }
+            SlotData::ScalarInt(cur) if indices.is_empty() => {
+                *cur = Self::apply_int_op(*cur, code, rhs);
+                self.bump();
+                Ok(true)
+            }
+            SlotData::ScalarInt(_) => {
+                let _ = Self::flat_offset(partial, r, &slot.dims, indices)?;
+                unreachable!()
+            }
+            SlotData::Float(_) | SlotData::Str(_) => Ok(false),
+        }
+    }
+
+    pub fn write_int_op(
+        &mut self,
+        r: VarRef,
+        indices: &[i64],
+        code: u8,
+        rhs: i64,
+    ) -> Result<bool, yu_log::Diag> {
+        if !matches!(code, 0 | 1 | 2 | 3 | 6 | 7 | 8) {
+            return Ok(false);
+        }
+        let partial = self.partial_index;
+        let slot = self.cell_mut(r).ok_or_else(|| {
+            diag::fatal(
+                code::rt::VAR_UNDECLARED,
+                Boundary::Script,
+                format!(
+                    "写入未声明变量 {}(引擎同族错误;脚本先声明或用工程 ysv 初值)",
+                    r.display()
+                ),
+            )
+        })?;
+        match &mut slot.storage {
+            SlotData::ScalarInt(cur) if indices.is_empty() => {
+                *cur = Self::apply_int_op(*cur, code, rhs);
+                self.bump();
+                Ok(true)
+            }
+            SlotData::ScalarInt(_) => {
+                let _ = Self::flat_offset(partial, r, &slot.dims, indices)?;
+                unreachable!()
+            }
+            SlotData::Int(v) => {
+                let flat = Self::flat_offset(partial, r, &slot.dims, indices)?;
+                v[flat] = Self::apply_int_op(v[flat], code, rhs);
+                self.bump();
+                Ok(true)
+            }
+            SlotData::Float(_) | SlotData::Str(_) => Ok(false),
         }
     }
 
@@ -1027,11 +1341,11 @@ impl VariableStore {
             )
         })?;
         if slot.is_scalar() && indices.is_empty() {
-            return Ok(slot.data[0].clone());
+            return Ok(slot.get_value(0));
         }
         // 引擎 opcode 0x48:数组变量不带下标时读 0 号元素(§3.10)。
         let flat = Self::flat_offset(self.partial_index, r, &slot.dims, indices)?;
-        Ok(slot.data[flat].clone())
+        Ok(slot.get_value(flat))
     }
 
     /// 写入:`indices` 空 = 标量;数组元素写入,类型按**槽位当前类型**转换。
@@ -1050,15 +1364,13 @@ impl VariableStore {
                 ),
             )
         })?;
-        let ty = slot.ty;
         if slot.is_scalar() && indices.is_empty() {
-            slot.data[0] = coerce_to(ty, value);
+            slot.set_value(0, value);
             self.bump();
             return Ok(());
         }
-        let stored = coerce_to(ty, value);
         let flat = Self::flat_offset(partial, r, &slot.dims, indices)?;
-        slot.data[flat] = stored;
+        slot.set_value(flat, value);
         self.bump();
         Ok(())
     }
@@ -1090,15 +1402,13 @@ impl VariableStore {
                 ),
             )
         })?;
-        let ty = slot.ty;
         if slot.is_scalar() && indices.is_empty() {
-            slot.data[0] = coerce_to_owned(ty, value);
+            slot.set_value_owned(0, value);
             self.bump();
             return Ok(());
         }
-        let stored = coerce_to_owned(ty, value);
         let flat = Self::flat_offset(partial, r, &slot.dims, indices)?;
-        slot.data[flat] = stored;
+        slot.set_value_owned(flat, value);
         self.bump();
         Ok(())
     }
@@ -1117,19 +1427,24 @@ impl VariableStore {
                 format!("恢复目标未声明 {}(手册:读档前脚本须先声明)", r.display()),
             )
         })?;
-        if slot.data.len() != data.len() {
+        if slot.len() != data.len() {
             return Err(diag::fatal(
                 code::rt::VAR_SHAPE,
                 Boundary::Script,
                 format!(
                     "恢复元素数不符:{} 槽 {} 个,块 {} 个",
                     r.display(),
-                    slot.data.len(),
+                    slot.len(),
                     data.len()
                 ),
             ));
         }
-        slot.data = data;
+        slot.storage = match slot.ty {
+            ElemType::Int if slot.dims.is_empty() => SlotData::ScalarInt(coerce_int(&data[0])),
+            ElemType::Int => SlotData::Int(data.iter().map(coerce_int).collect()),
+            ElemType::Float => SlotData::Float(data.iter().map(coerce_float).collect()),
+            ElemType::Str => SlotData::Str(data.into_iter().map(coerce_str_owned).collect()),
+        };
         self.bump();
         Ok(())
     }
@@ -1147,18 +1462,38 @@ impl VariableStore {
         ty: ElemType,
     ) -> Option<usize> {
         let slot = self.cell(r)?;
-        for (index, value) in slot.data.iter().enumerate().skip(start) {
-            let hit = match ty {
-                ElemType::Str => {
-                    matches!((needle, value), (Value::Str(a), Value::Str(b)) if a == b)
-                }
-                _ => needle.as_f64() == value.as_f64(),
-            };
-            if hit {
-                return Some(index);
+        match (&slot.storage, ty) {
+            (SlotData::Str(v), ElemType::Str) => {
+                let Value::Str(target) = needle else {
+                    return None;
+                };
+                v.iter()
+                    .enumerate()
+                    .skip(start)
+                    .find_map(|(i, s)| (s == target).then_some(i))
+            }
+            (SlotData::Int(v), _) => {
+                let target = needle.as_f64();
+                v.iter()
+                    .enumerate()
+                    .skip(start)
+                    .find_map(|(i, &val)| (Some(val as f64) == target).then_some(i))
+            }
+            (SlotData::ScalarInt(val), _) => {
+                (start == 0 && Some(*val as f64) == needle.as_f64()).then_some(0)
+            }
+            (SlotData::Float(v), _) => {
+                let target = needle.as_f64();
+                v.iter()
+                    .enumerate()
+                    .skip(start)
+                    .find_map(|(i, &val)| (Some(val) == target).then_some(i))
+            }
+            (SlotData::Str(v), _) => {
+                let target = needle.as_f64();
+                (target.is_none() && start < v.len()).then_some(start)
             }
         }
-        None
     }
 
     /// 键的**确定顺序**遍历(存档/事件用)。
@@ -1179,7 +1514,7 @@ impl VariableStore {
                 VarSpace::At
             };
             for (id, cell) in table.iter().enumerate() {
-                if let Some(slot) = cell.as_deref() {
+                if let Some(slot) = cell.as_ref() {
                     rows.push((space, id as u16, slot));
                 }
             }
@@ -1378,5 +1713,73 @@ mod tests {
         );
         assert_eq!(Value::Float(f64::INFINITY).to_int_lossy(), i64::MIN);
         assert_eq!(Value::Float(f64::NAN).to_int_lossy(), i64::MIN);
+    }
+
+    #[test]
+    fn variable_store_fast_int_and_str_paths_match_general_semantics() {
+        let mut store = VariableStore::new();
+        let i_var = VarRef::new(VarSpace::At, 100);
+        store.reset_declared_scalar_int(i_var, 10);
+        assert_eq!(store.read_int(i_var, &[]).unwrap(), Some(10));
+        // Overwrite existing scalar Int slot in place.
+        store.reset_declared_scalar_int(i_var, 25);
+        assert_eq!(store.read_int(i_var, &[]).unwrap(), Some(25));
+        // Compound int ops: =, +=, -=, *=, &=, |=, ^=
+        assert!(store.write_int_op(i_var, &[], 1, 5).unwrap()); // 30
+        assert!(store.write_int_op(i_var, &[], 2, 10).unwrap()); // 20
+        assert!(store.write_int_op(i_var, &[], 3, 3).unwrap()); // 60
+        assert!(store.write_int_op(i_var, &[], 6, 0x0F).unwrap()); // 12
+        assert!(store.write_int_op(i_var, &[], 7, 0x30).unwrap()); // 60
+        assert!(store.write_int_op(i_var, &[], 8, 0x05).unwrap()); // 57
+        assert_eq!(store.read_int(i_var, &[]).unwrap(), Some(57));
+        // Unsupported op (div=4) returns Ok(false) without mutating.
+        assert!(!store.write_int_op(i_var, &[], 4, 2).unwrap());
+        assert_eq!(store.read_int(i_var, &[]).unwrap(), Some(57));
+
+        // Zero-copy string borrow (scalar and 1D array).
+        let s_var = VarRef::new(VarSpace::Dollar, 200);
+        store.declare(s_var, ElemType::Str, &[], &Value::Str(b"hello".to_vec()));
+        assert_eq!(store.read_str(s_var, &[]).unwrap(), Some(b"hello".as_slice()));
+        assert_eq!(store.read_int(s_var, &[]).unwrap(), None);
+        assert!(!store.write_int_op(s_var, &[], 0, 1).unwrap());
+
+        let arr = VarRef::new(VarSpace::Dollar, 201);
+        store.declare(arr, ElemType::Str, &[3], &Value::Str(b"init".to_vec()));
+        store
+            .write_owned(arr, &[2], Value::Str(b"tail".to_vec()))
+            .unwrap();
+        assert_eq!(store.read_str(arr, &[]).unwrap(), Some(b"init".as_slice()));
+        assert_eq!(store.read_str(arr, &[2]).unwrap(), Some(b"tail".as_slice()));
+
+        // Compact 1D/2D integer array fast read/write + scalar_int_at + to_values parity.
+        let iarr = VarRef::new(VarSpace::At, 202);
+        store.declare(iarr, ElemType::Int, &[2, 3], &Value::Int(7));
+        assert_eq!(store.read_int(iarr, &[0, 0]).unwrap(), Some(7));
+        assert!(store.write_array_int_op(iarr, &[1, 2], 0, 42).unwrap());
+        assert!(store.write_array_int_op(iarr, &[1, 2], 1, 8).unwrap()); // 50
+        assert!(store.write_array_int_op(iarr, &[1, 2], 2, 5).unwrap()); // 45
+        assert!(store.write_array_int_op(iarr, &[1, 2], 3, 2).unwrap()); // 90
+        assert_eq!(store.read_int(iarr, &[1, 2]).unwrap(), Some(90));
+        assert_eq!(store.scalar_int_at(100), Some(57));
+        assert_eq!(store.scalar_int_at(202), None);
+        assert_eq!(store.read_int(iarr, &[]).unwrap(), Some(7));
+        assert_eq!(
+            store.cell(iarr).unwrap().to_values(),
+            vec![
+                Value::Int(7),
+                Value::Int(7),
+                Value::Int(7),
+                Value::Int(7),
+                Value::Int(7),
+                Value::Int(90),
+            ]
+        );
+        // Out-of-bounds array index reports recoverable VAR_SHAPE error.
+        assert!(store.write_array_int_op(iarr, &[2, 0], 0, 1).is_err());
+        assert!(store.write_array_int_op(iarr, &[-1, 0], 0, 1).is_err());
+        // write_array_int_op on ScalarInt with empty indices must not panic, and non-empty errors cleanly.
+        assert!(store.write_array_int_op(i_var, &[], 1, 3).unwrap());
+        assert_eq!(store.scalar_int_at(100), Some(60));
+        assert!(store.write_array_int_op(i_var, &[0], 0, 1).is_err());
     }
 }

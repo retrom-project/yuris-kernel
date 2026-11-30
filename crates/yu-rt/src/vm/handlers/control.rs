@@ -34,8 +34,9 @@ impl Vm {
                 None => value,
             };
             arg_ord += 1;
-            frame.args[idx] = Some(ty.coerce(value));
-            frame.arg_flags[idx] = true;
+            let slots = frame.slots_mut();
+            slots.args[idx] = Some(ty.coerce(value));
+            slots.arg_flags[idx] = true;
         }
         // `YU_SP_TRACE=1`:定点记录 0.500 精灵动画宏的入口参数。
         // 只覆盖 `SP.SETADD.SET`/`SP.GO.SET`/`SP.SET.SET` 三个调用点,
@@ -57,7 +58,10 @@ impl Vm {
             if n < 60 {
                 eprintln!(
                     "[sp] s{} pc{} -> {} args={:?}",
-                    st.script_id, cmd.pc, name, frame.args
+                    st.script_id,
+                    cmd.pc,
+                    name,
+                    frame.slots.as_ref().map(|s| &s.args)
                 );
             }
         }
@@ -90,6 +94,7 @@ impl Vm {
             // 基帧 RETURN = 任务结束(手册 `basic/task.html`)。
             return Ok(StepOutcome::Finish);
         }
+        let mut has_ret = false;
         let mut ret: [Option<Value>; 16] = Default::default();
         let mut flags = [false; 16];
         for w in &cmd.windows {
@@ -103,6 +108,7 @@ impl Vm {
             let value = self.eval_window(st, w)?;
             ret[idx] = Some(ty.coerce(value));
             flags[idx] = true;
+            has_ret = true;
         }
         let frame = st.frames.pop().expect("帧数 > 1");
         // 被调层未闭合的 IF/LOOP 不得泄漏给调用方(块结构按调用层独立)。
@@ -110,8 +116,14 @@ impl Vm {
         st.loops.truncate(frame.loop_depth);
         // 返回值写进**调用方**那一层(弹出后 `last_mut()`)。
         if let Some(caller) = st.frames.last_mut() {
-            caller.ret = ret;
-            caller.ret_flags = flags;
+            if has_ret {
+                let slots = caller.slots_mut();
+                slots.ret = ret;
+                slots.ret_flags = flags;
+            } else if let Some(slots) = caller.slots.as_mut() {
+                slots.ret = Default::default();
+                slots.ret_flags = [false; 16];
+            }
         }
         let from_pc = cmd.pc;
         self.jump_to(
@@ -154,9 +166,10 @@ impl Vm {
     /// ⇒ 记诊断后按**「假」**处理;`Fatal` 照常抛出(任务终止)。
     /// 策略集中在这里:两处各写一份时曾经分叉过 —— `ELSE` 用 `?` 抛出,
     /// 通用错误处理「留痕后继续下一条」,于是直接落进 else 体。
-    pub(super) fn eval_condition(&mut self, st: &mut ExecState, w: &CmdWindow) -> Result<bool, VmError> {
-        match self.eval_window(st, w) {
-            Ok(v) => Ok(v.truthy()?),
+    pub(crate) fn eval_condition(&mut self, st: &mut ExecState, w: &CmdWindow) -> Result<bool, VmError> {
+        match self.eval_window_raw(st, w) {
+            Ok(Ok(i)) => Ok(i != 0),
+            Ok(Err(v)) => Ok(v.truthy()?),
             Err(d) => {
                 let recoverable = matches!(
                     d.severity,
@@ -208,14 +221,16 @@ impl Vm {
             )
             .into());
         }
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: JumpKind::IfFalse,
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: JumpKind::IfFalse,
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
@@ -258,14 +273,16 @@ impl Vm {
         }
         let next = cmd.windows[1].rec.length;
         let to = if next != 0 { next } else { top.end_pc };
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: JumpKind::Else,
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: JumpKind::Else,
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
@@ -275,14 +292,16 @@ impl Vm {
         let top = *st.if_stack.last().ok_or_else(|| {
             diag::fatal(code::rt::CMD_WINDOWS, Boundary::Script, "IFBLEND 无配对 IF")
         })?;
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: top.end_pc,
-            to_script: st.script_id,
-            kind: JumpKind::Else,
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: top.end_pc,
+                to_script: st.script_id,
+                kind: JumpKind::Else,
+            });
+        }
         st.pc = top.end_pc;
         Ok(StepOutcome::Continue)
     }
@@ -353,18 +372,20 @@ impl Vm {
             st.if_stack.truncate(keep + 1);
         }
         st.base_a = base;
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: if cont {
-                JumpKind::IfContinue
-            } else {
-                JumpKind::IfBreak
-            },
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: if cont {
+                    JumpKind::IfContinue
+                } else {
+                    JumpKind::IfBreak
+                },
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
@@ -426,14 +447,16 @@ impl Vm {
             }
             // `_LC` 必须读到新值;引擎 LOOPEND 先 +1 再回跳。
             st.base_a = top.base_a;
-            self.emit_flow(VmEvent::Jump {
-                frame: self.frame(),
-                script: st.script_id,
-                pc: cmd.pc,
-                to_pc: top.body_pc,
-                to_script: st.script_id,
-                kind: JumpKind::LoopBack,
-            });
+            if self.record_events {
+                self.emit_flow(VmEvent::Jump {
+                    frame: self.frame(),
+                    script: st.script_id,
+                    pc: cmd.pc,
+                    to_pc: top.body_pc,
+                    to_script: st.script_id,
+                    kind: JumpKind::LoopBack,
+                });
+            }
             st.pc = top.body_pc;
         } else {
             st.loops.pop();
@@ -490,18 +513,20 @@ impl Vm {
             st.if_stack.truncate(target.if_depth);
         }
         st.base_a = target.base_a;
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: target.end_pc,
-            to_script: st.script_id,
-            kind: if cont {
-                JumpKind::LoopContinue
-            } else {
-                JumpKind::LoopBreak
-            },
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: target.end_pc,
+                to_script: st.script_id,
+                kind: if cont {
+                    JumpKind::LoopContinue
+                } else {
+                    JumpKind::LoopBreak
+                },
+            });
+        }
         st.pc = target.end_pc;
         Ok(StepOutcome::Continue)
     }
@@ -682,6 +707,9 @@ impl Vm {
             .windows
             .get(index)
             .ok_or_else(|| windows_error(cmd, "缺少标签窗口"))?;
+        if let Some(hit) = w.const_label {
+            return Ok(Some(hit));
+        }
         // 常量标签(窗口里没有变量引用)按调用点缓存:官方语料的
         // `GOSUB #label` 每帧成千上万次,旧实现每次都重解码窗口、
         // 在 BTreeMap 里按字节查表、再把 `Label` 的两个堆字符串克隆一遍。
@@ -760,14 +788,16 @@ impl Vm {
             )
             .into());
         }
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: from_pc,
-            to_pc,
-            to_script,
-            kind,
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: from_pc,
+                to_pc,
+                to_script,
+                kind,
+            });
+        }
         st.script_id = to_script;
         st.pc = to_pc;
         st.base_a = base_a;

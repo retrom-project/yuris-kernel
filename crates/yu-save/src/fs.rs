@@ -49,6 +49,14 @@ pub trait SaveFs: Send + Sync {
     fn remove_dir(&self, path: &Path) -> io::Result<()>;
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
     fn exists(&self, path: &Path) -> bool;
+    /// 查询常规文件字节长度（不存在或为目录返回 `None`）。
+    fn file_size(&self, path: &Path) -> Option<u64> {
+        self.read(path).ok().map(|b| b.len() as u64)
+    }
+    /// 查询目录是否存在。
+    fn is_dir(&self, path: &Path) -> bool {
+        self.list(path).is_ok()
+    }
     /// 解析符号链接与 `..`。不支持/目标不存在的平台返回 `None`，
     /// 调用方退化为词法校验（与旧行为同口径）。
     fn canonicalize(&self, path: &Path) -> Option<PathBuf>;
@@ -146,6 +154,17 @@ impl SaveFs for NativeSaveFs {
 
     fn exists(&self, path: &Path) -> bool {
         path.exists()
+    }
+
+    fn file_size(&self, path: &Path) -> Option<u64> {
+        std::fs::metadata(path)
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
     }
 
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {

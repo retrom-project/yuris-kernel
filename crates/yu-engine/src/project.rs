@@ -16,13 +16,293 @@
 //!
 //! 读取与执行都在本进程(native):浏览器不接触包字节。
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use yu_vfs::{Codec, DataSource, DirSource, Mount, YpfSource};
+use yu_log::{code, Boundary, Diag};
+use yu_vfs::{Codec, DataSource, DirSource, Entry, EntryKind, LookupKey, Mount, ReadSeek, YpfSource};
 
 use crate::{Failure, EXIT_MISSING};
+
+/// Remote project file descriptor for non-POSIX/browser hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteFileEntry {
+    pub path: String,
+    pub size: u64,
+}
+
+/// Host-provided range-read backend for remote game trees (e.g. Retrom Content I/O).
+pub trait RemoteProjectFs: Send + Sync {
+    fn open_reader(&self, rel_path: &str, size: u64) -> Result<Box<dyn ReadSeek>, String>;
+    fn read_range(&self, rel_path: &str, offset: u64, len: usize) -> Result<Vec<u8>, String>;
+    /// Advisory hint to warm remote byte ranges concurrently before sequential reads.
+    fn prefetch_ranges(&self, _ranges: &[(&str, u64, usize)]) {}
+}
+
+#[derive(Clone)]
+struct RemoteProject {
+    /// Normalized lowercase relative path -> original path & size.
+    files: Vec<RemoteFileEntry>,
+    sizes: HashMap<String, u64>,
+    fs: Arc<dyn RemoteProjectFs>,
+    /// Data-root prefix inside the archive (`""` or `"data/"`).
+    data_prefix: String,
+}
+
+impl std::fmt::Debug for RemoteProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteProject")
+            .field("files", &self.files.len())
+            .field("data_prefix", &self.data_prefix)
+            .finish()
+    }
+}
+
+/// Read-only `DataSource` backed by `RemoteProjectFs` for loose files under a prefix.
+struct RemoteDirSource {
+    name: String,
+    fs: Arc<dyn RemoteProjectFs>,
+    lookup: HashMap<LookupKey, (String, u64)>,
+    lookup_ci: HashMap<Vec<u8>, Option<(String, u64)>>,
+    children: BTreeMap<LookupKey, BTreeMap<Vec<u8>, Entry>>,
+    dirs: std::collections::BTreeSet<LookupKey>,
+    files: std::collections::BTreeSet<LookupKey>,
+}
+
+impl RemoteDirSource {
+    fn new(
+        name: String,
+        prefix: &str,
+        entries: &[RemoteFileEntry],
+        fs: Arc<dyn RemoteProjectFs>,
+        codec: Codec,
+    ) -> Self {
+        let mut lookup = HashMap::new();
+        let mut lookup_ci: HashMap<Vec<u8>, Option<(String, u64)>> = HashMap::new();
+        let mut children: BTreeMap<LookupKey, BTreeMap<Vec<u8>, Entry>> = BTreeMap::new();
+        let mut dirs = std::collections::BTreeSet::new();
+        let mut files = std::collections::BTreeSet::new();
+        dirs.insert(LookupKey::root());
+
+        for entry in entries {
+            let norm = entry.path.replace('\\', "/");
+            let trimmed = norm.trim_start_matches('/');
+            let rel = if prefix.is_empty() {
+                trimmed
+            } else {
+                let Some(rest) = trimmed.strip_prefix(prefix) else {
+                    continue;
+                };
+                rest
+            };
+            if rel.is_empty() {
+                continue;
+            }
+            let Ok(encoded) = yu_format::Codec::Cp932.encode(rel, b"remote-dir") else {
+                // Fall back to UTF-8 bytes when non-CP932 loose filenames exist.
+                let Ok(key) = LookupKey::new(rel.as_bytes(), codec) else {
+                    continue;
+                };
+                Self::insert_entry(
+                    &mut lookup,
+                    &mut lookup_ci,
+                    &mut children,
+                    &mut dirs,
+                    &mut files,
+                    key,
+                    entry.path.clone(),
+                    entry.size,
+                );
+                continue;
+            };
+            if let Ok(key) = LookupKey::new(&encoded, codec) {
+                Self::insert_entry(
+                    &mut lookup,
+                    &mut lookup_ci,
+                    &mut children,
+                    &mut dirs,
+                    &mut files,
+                    key,
+                    entry.path.clone(),
+                    entry.size,
+                );
+            }
+        }
+
+        Self {
+            name,
+            fs,
+            lookup,
+            lookup_ci,
+            children,
+            dirs,
+            files,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_entry(
+        lookup: &mut HashMap<LookupKey, (String, u64)>,
+        lookup_ci: &mut HashMap<Vec<u8>, Option<(String, u64)>>,
+        children: &mut BTreeMap<LookupKey, BTreeMap<Vec<u8>, Entry>>,
+        dirs: &mut std::collections::BTreeSet<LookupKey>,
+        files: &mut std::collections::BTreeSet<LookupKey>,
+        key: LookupKey,
+        orig_path: String,
+        size: u64,
+    ) {
+        if dirs.contains(&key) {
+            return;
+        }
+        let parent = key.parent().unwrap_or_else(LookupKey::root);
+        Self::insert_dir_chain(children, dirs, &parent);
+        if let Some(name) = key.file_name() {
+            let name_vec = name.to_vec();
+            files.insert(key.clone());
+            children.entry(parent).or_default().insert(
+                name_vec.clone(),
+                Entry {
+                    name: name_vec,
+                    kind: EntryKind::File,
+                    size: Some(size),
+                },
+            );
+            let ci = key.as_bytes().to_ascii_lowercase();
+            match lookup_ci.get_mut(&ci) {
+                Some(slot) => *slot = None,
+                None => {
+                    lookup_ci.insert(ci, Some((orig_path.clone(), size)));
+                }
+            }
+            lookup.insert(key, (orig_path, size));
+        }
+    }
+
+    fn insert_dir_chain(
+        children: &mut BTreeMap<LookupKey, BTreeMap<Vec<u8>, Entry>>,
+        dirs: &mut std::collections::BTreeSet<LookupKey>,
+        path: &LookupKey,
+    ) {
+        if path.is_root() || dirs.contains(path) {
+            return;
+        }
+        let parent = path.parent().unwrap_or_else(LookupKey::root);
+        Self::insert_dir_chain(children, dirs, &parent);
+        if let Some(name) = path.file_name() {
+            let name_vec = name.to_vec();
+            dirs.insert(path.clone());
+            children.entry(parent).or_default().insert(
+                name_vec.clone(),
+                Entry {
+                    name: name_vec,
+                    kind: EntryKind::Dir,
+                    size: None,
+                },
+            );
+        }
+    }
+
+    fn resolve(&self, path: &LookupKey) -> Option<&(String, u64)> {
+        self.lookup.get(path).or_else(|| {
+            self.lookup_ci
+                .get(&path.as_bytes().to_ascii_lowercase())
+                .and_then(|opt| opt.as_ref())
+        })
+    }
+}
+
+impl DataSource for RemoteDirSource {
+    fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
+        let Some((rel, size)) = self.resolve(path) else {
+            return Err(Diag::recoverable(code::vfs::MISSING, Boundary::Data)
+                .at_data(path.as_bytes().to_vec(), 0)
+                .with_detail(format!("{}: entry not found", self.name)));
+        };
+        if *size == 0 {
+            return Ok(Vec::new());
+        }
+        let len = usize::try_from(*size).map_err(|_| {
+            Diag::fatal(code::vfs::IO, Boundary::Data)
+                .at_data(path.as_bytes().to_vec(), 0)
+                .with_detail("remote file size exceeds usize")
+        })?;
+        self.fs.read_range(rel, 0, len).map_err(|e| {
+            Diag::fatal(code::vfs::IO, Boundary::Data)
+                .at_data(path.as_bytes().to_vec(), 0)
+                .with_detail(format!("{}: read failed: {e}", self.name))
+        })
+    }
+
+    fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
+        self.open_range(path, 0, max)
+    }
+
+    fn open_range(&self, path: &LookupKey, offset: u64, len: usize) -> Result<Vec<u8>, Diag> {
+        let Some((rel, size)) = self.resolve(path) else {
+            return Err(Diag::recoverable(code::vfs::MISSING, Boundary::Data)
+                .at_data(path.as_bytes().to_vec(), 0)
+                .with_detail(format!("{}: entry not found", self.name)));
+        };
+        if offset >= *size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let want = ((*size - offset) as usize).min(len);
+        self.fs.read_range(rel, offset, want).map_err(|e| {
+            Diag::fatal(code::vfs::IO, Boundary::Data)
+                .at_data(path.as_bytes().to_vec(), offset)
+                .with_detail(format!("{}: range read failed: {e}", self.name))
+        })
+    }
+
+    fn file_len(&self, path: &LookupKey) -> Option<u64> {
+        self.resolve(path).map(|&(_, size)| size)
+    }
+
+    fn prefetch_keys(&self, keys: &[LookupKey]) {
+        let mut ranges: Vec<(&str, u64, usize)> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some((rel, size)) = self.resolve(key) {
+                if *size > 0 {
+                    if let Ok(len) = usize::try_from(*size) {
+                        ranges.push((rel.as_str(), 0, len));
+                    }
+                }
+            }
+        }
+        if !ranges.is_empty() {
+            self.fs.prefetch_ranges(&ranges);
+        }
+    }
+
+    fn exists(&self, path: &LookupKey) -> bool {
+        self.resolve(path).is_some()
+    }
+
+    fn list(&self, path: &LookupKey) -> Result<Vec<Entry>, Diag> {
+        if self.files.contains(path) {
+            return Err(Diag::recoverable(code::vfs::NOT_DIR, Boundary::Data)
+                .at_data(path.as_bytes().to_vec(), 0)
+                .with_detail(format!("{}: path is a file", self.name)));
+        }
+        if !self.dirs.contains(path) {
+            return Err(Diag::recoverable(code::vfs::MISSING, Boundary::Data)
+                .at_data(path.as_bytes().to_vec(), 0)
+                .with_detail(format!("{}: entry not found", self.name)));
+        }
+        Ok(self
+            .children
+            .get(path)
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    fn source_name(&self) -> &str {
+        &self.name
+    }
+}
 
 /// 语料编码(与全仓一致)。
 pub const CODEC: Codec = Codec::Cp932;
@@ -139,6 +419,8 @@ pub struct Project {
     /// 内容哈希命名 ⇒ 重复写入幂等;所有 `open_source()`/`mount()` 出来的
     /// 数据源共享同一份,渲染器纹理解析与 VM 资产解析看到相同字节。
     overlay: yu_vfs::SharedMem,
+    /// Optional remote range-read backend for non-POSIX/browser hosts.
+    remote: Option<RemoteProject>,
 }
 
 /// `/api/status` 用的数据入口摘要。
@@ -315,7 +597,261 @@ impl Project {
             loose,
             source_order: SourceOrder::default(),
             overlay,
+            remote: None,
         })
+    }
+
+    /// Construct a `Project` over a remote range-read file tree (e.g., browser Content I/O).
+    pub fn from_remote(
+        files: Vec<RemoteFileEntry>,
+        fs: Arc<dyn RemoteProjectFs>,
+    ) -> Result<Self, Failure> {
+        let overlay = yu_vfs::SharedMem::new(CODEC);
+        let mut sizes = HashMap::with_capacity(files.len());
+        let mut has_data_dir = false;
+        for entry in &files {
+            let norm = entry.path.replace('\\', "/");
+            let trimmed = norm.trim_start_matches('/');
+            sizes.insert(trimmed.to_string(), entry.size);
+            if trimmed.starts_with("data/") || trimmed.starts_with("DATA/") {
+                has_data_dir = true;
+            }
+        }
+        let data_prefix = if has_data_dir {
+            "data/".to_string()
+        } else {
+            String::new()
+        };
+
+        let mut packs = PackSet::default();
+        let mut updates: Vec<(u32, PathBuf)> = Vec::new();
+        let mut candidates: Vec<(String, u64)> = Vec::new();
+        for entry in &files {
+            let norm = entry.path.replace('\\', "/");
+            let trimmed = norm.trim_start_matches('/');
+            let lower = trimmed.to_ascii_lowercase();
+            if !lower.ends_with(".ypf") {
+                continue;
+            }
+            let in_scope = if data_prefix.is_empty() {
+                !lower.contains('/')
+                    || (lower.starts_with("pac/") && !lower["pac/".len()..].contains('/'))
+            } else {
+                !lower.contains('/')
+                    || (lower.starts_with("pac/") && !lower["pac/".len()..].contains('/'))
+                    || (lower.starts_with("data/") && !lower["data/".len()..].contains('/'))
+                    || (lower.starts_with("data/pac/")
+                        && !lower["data/pac/".len()..].contains('/'))
+            };
+            if in_scope {
+                candidates.push((trimmed.to_string(), entry.size));
+            }
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (rel, size) in candidates {
+            let path = PathBuf::from(&rel);
+            let is_ypf = size >= 4
+                && fs
+                    .read_range(&rel, 0, 4)
+                    .map(|b| b.as_slice() == YPF_MAGIC)
+                    .unwrap_or(false);
+            if !is_ypf {
+                packs.skipped.push(path);
+            } else if let Some(n) = update_number(&path) {
+                updates.push((n, path));
+            } else {
+                packs.base.push(path);
+            }
+        }
+        packs.base.sort();
+        updates.sort_by_key(|(n, _)| *n);
+        packs.updates = updates.into_iter().map(|(_, path)| path).collect();
+
+        let has_loose_marker = files.iter().any(|entry| {
+            let norm = entry.path.replace('\\', "/");
+            let trimmed = norm.trim_start_matches('/').to_ascii_lowercase();
+            let rest = if data_prefix.is_empty() {
+                trimmed.as_str()
+            } else {
+                match trimmed.strip_prefix("data/") {
+                    Some(r) => r,
+                    None => return false,
+                }
+            };
+            CONTENT_MARKERS
+                .iter()
+                .any(|m| rest.starts_with(&format!("{m}/")))
+        });
+        let root = PathBuf::from("/game");
+        let data_root = if data_prefix.is_empty() {
+            root.clone()
+        } else {
+            root.join("data")
+        };
+        let loose = has_loose_marker.then(|| data_root.clone());
+        if packs.is_empty() && loose.is_none() {
+            return Err(Failure::new(
+                EXIT_MISSING,
+                "remote game has no YPF packs and no loose YU-RIS data directories",
+            ));
+        }
+
+        Ok(Self {
+            root: root.clone(),
+            aux_root: root,
+            data_root,
+            packs,
+            loose,
+            source_order: SourceOrder::default(),
+            overlay,
+            remote: Some(RemoteProject {
+                files,
+                sizes,
+                fs,
+                data_prefix,
+            }),
+        })
+    }
+
+    /// Read a root-level file by ASCII case-insensitive filename (works for both local & remote).
+    pub fn read_root_file_ci(&self, name: &str) -> Option<Vec<u8>> {
+        let target = name.to_ascii_lowercase();
+        if let Some(remote) = &self.remote {
+            for entry in &remote.files {
+                let norm = entry.path.replace('\\', "/");
+                let trimmed = norm.trim_start_matches('/');
+                if !trimmed.contains('/') && trimmed.to_ascii_lowercase() == target {
+                    let len = usize::try_from(entry.size).ok()?;
+                    return remote.fs.read_range(trimmed, 0, len).ok();
+                }
+            }
+            if !remote.data_prefix.is_empty() {
+                for entry in &remote.files {
+                    let norm = entry.path.replace('\\', "/");
+                    let trimmed = norm.trim_start_matches('/');
+                    if let Some(rest) = trimmed
+                        .strip_prefix("data/")
+                        .or_else(|| trimmed.strip_prefix("DATA/"))
+                    {
+                        if !rest.contains('/') && rest.to_ascii_lowercase() == target {
+                            let len = usize::try_from(entry.size).ok()?;
+                            return remote.fs.read_range(trimmed, 0, len).ok();
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        for dir in [self.root(), self.aux_root(), self.data_root()] {
+            let direct = dir.join(name);
+            if direct.is_file() {
+                if let Ok(bytes) = std::fs::read(&direct) {
+                    return Some(bytes);
+                }
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.filter_map(Result::ok) {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.to_ascii_lowercase() == target)
+                    {
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            return Some(bytes);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Check if a root-level file exists (ASCII case-insensitive).
+    pub fn has_root_file_ci(&self, name: &str) -> bool {
+        let target = name.to_ascii_lowercase();
+        if let Some(remote) = &self.remote {
+            return remote.files.iter().any(|entry| {
+                let norm = entry.path.replace('\\', "/");
+                let trimmed = norm.trim_start_matches('/');
+                !trimmed.contains('/') && trimmed.to_ascii_lowercase() == target
+            });
+        }
+        if self.root().join(name).is_file() {
+            return true;
+        }
+        if let Ok(entries) = std::fs::read_dir(self.root()) {
+            for entry in entries.filter_map(Result::ok) {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase() == target)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// List root `.exe` files (excluding helpers when requested) sorted by descending size.
+    pub fn list_root_exes(&self, max_bytes: u64) -> Vec<(u64, PathBuf)> {
+        let mut exes: Vec<(u64, PathBuf)> = Vec::new();
+        if let Some(remote) = &self.remote {
+            for entry in &remote.files {
+                let norm = entry.path.replace('\\', "/");
+                let trimmed = norm.trim_start_matches('/');
+                let in_root = !trimmed.contains('/')
+                    || (!remote.data_prefix.is_empty()
+                        && trimmed
+                            .to_ascii_lowercase()
+                            .strip_prefix("data/")
+                            .is_some_and(|r| !r.contains('/')));
+                if in_root
+                    && trimmed.to_ascii_lowercase().ends_with(".exe")
+                    && entry.size > 0
+                    && entry.size <= max_bytes
+                {
+                    exes.push((entry.size, PathBuf::from(trimmed)));
+                }
+            }
+            exes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            return exes;
+        }
+        for dir in [self.root(), self.data_root()] {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"))
+                {
+                    if let Ok(meta) = p.metadata() {
+                        let len = meta.len();
+                        if len > 0 && len <= max_bytes && !exes.iter().any(|(_, e)| e == &p) {
+                            exes.push((len, p));
+                        }
+                    }
+                }
+            }
+        }
+        exes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        exes
+    }
+
+    /// Read a file referenced by `list_root_exes` (local path or remote relative path).
+    pub fn read_listed_file(&self, path: &Path) -> Option<Vec<u8>> {
+        if let Some(remote) = &self.remote {
+            let rel = path.to_string_lossy().replace('\\', "/");
+            let size = *remote.sizes.get(rel.as_str())?;
+            let len = usize::try_from(size).ok()?;
+            return remote.fs.read_range(&rel, 0, len).ok();
+        }
+        std::fs::read(path).ok()
     }
 
     pub fn root(&self) -> &Path {
@@ -413,6 +949,31 @@ impl Project {
     }
 
     fn push_packs(&self, mount: &mut Mount) -> Result<(), Failure> {
+        if let Some(remote) = &self.remote {
+            for path in self.packs.base.iter().chain(self.packs.updates.iter()) {
+                let rel = path.to_string_lossy().replace('\\', "/");
+                let size = *remote.sizes.get(rel.as_str()).ok_or_else(|| {
+                    Failure::runtime(format!("missing remote pack size for {rel}"))
+                })?;
+                let reader = remote
+                    .fs
+                    .open_reader(&rel, size)
+                    .map_err(|e| Failure::runtime(format!("打开 {rel} 失败: {e}")))?;
+                let mut source = YpfSource::open_reader(path, reader, size, CODEC)
+                    .map_err(|d| Failure::runtime(format!("打开 {rel} 失败: {d}")))?;
+                let fs = Arc::clone(&remote.fs);
+                let pack_rel = rel.clone();
+                source.set_prefetch_ranges(Box::new(move |ranges| {
+                    let mapped: Vec<(&str, u64, usize)> = ranges
+                        .iter()
+                        .map(|&(off, len)| (pack_rel.as_str(), off, len))
+                        .collect();
+                    fs.prefetch_ranges(&mapped);
+                }));
+                mount.push(Box::new(source));
+            }
+            return Ok(());
+        }
         for path in &self.packs.base {
             mount.push(Box::new(open_ypf(path)?));
         }
@@ -423,6 +984,18 @@ impl Project {
     }
 
     fn push_loose(&self, mount: &mut Mount) -> Result<(), Failure> {
+        if let Some(remote) = &self.remote {
+            if self.loose.is_some() {
+                mount.push(Box::new(RemoteDirSource::new(
+                    "remote-loose".to_string(),
+                    &remote.data_prefix,
+                    &remote.files,
+                    Arc::clone(&remote.fs),
+                    CODEC,
+                )));
+            }
+            return Ok(());
+        }
         if let Some(dir) = &self.loose {
             if dir.is_dir() {
                 mount.push(Box::new(DirSource::open(dir, CODEC).map_err(|d| {
@@ -447,6 +1020,15 @@ impl Project {
 
     /// 辅助源:工程根(`system/YSCom/YSCom.ycd` 可能在这里;缺失不是错误)。
     pub fn open_aux(&self) -> Result<Box<dyn DataSource>, Failure> {
+        if let Some(remote) = &self.remote {
+            return Ok(Box::new(RemoteDirSource::new(
+                "remote-aux".to_string(),
+                "",
+                &remote.files,
+                Arc::clone(&remote.fs),
+                CODEC,
+            )));
+        }
         Ok(Box::new(DirSource::open(&self.aux_root, CODEC).map_err(
             |d| Failure::runtime(format!("打开 {} 失败: {d}", self.aux_root.display())),
         )?))
@@ -472,14 +1054,23 @@ impl Project {
             .or_else(|| self.packs.updates.first())
             .cloned()
             .unwrap_or_else(|| self.data_root.clone());
-        let bytes = self
-            .packs
-            .base
-            .iter()
-            .chain(self.packs.updates.iter())
-            .filter_map(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .sum();
+        let bytes = if let Some(remote) = &self.remote {
+            self.packs
+                .base
+                .iter()
+                .chain(self.packs.updates.iter())
+                .filter_map(|p| remote.sizes.get(p.to_string_lossy().replace('\\', "/").as_str()))
+                .copied()
+                .sum()
+        } else {
+            self.packs
+                .base
+                .iter()
+                .chain(self.packs.updates.iter())
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum()
+        };
         DatasetInfo {
             kind,
             path,

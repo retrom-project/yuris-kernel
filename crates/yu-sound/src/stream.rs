@@ -31,7 +31,7 @@
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use yu_log::clock::Instant;
 
 use opus_pure::{OggOpusReader, OggPacket, OpusDecoder, OpusHead, Trim};
 use yu_log::Diag;

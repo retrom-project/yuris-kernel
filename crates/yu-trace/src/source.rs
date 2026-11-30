@@ -187,6 +187,18 @@ impl DataSource for BoxedSource {
         self.0.open(path)
     }
 
+    fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
+        self.0.open_prefix(path, max)
+    }
+
+    fn open_range(&self, path: &LookupKey, offset: u64, len: usize) -> Result<Vec<u8>, Diag> {
+        self.0.open_range(path, offset, len)
+    }
+
+    fn file_len(&self, path: &LookupKey) -> Option<u64> {
+        self.0.file_len(path)
+    }
+
     fn exists(&self, path: &LookupKey) -> bool {
         self.0.exists(path)
     }

@@ -153,6 +153,11 @@ pub enum HandlerKind {
     /// `CSVINFO[SIZE=1]`:解析 CSV 并统计单元格数,写入 LET
     /// (REA v474 `0x435cfc`;槽 `0x65ecc0=FILE`/`0x65ecc1=SIZE`/`0x65ecc2=LET`)。
     Csvinfo,
+    /// v555 `other` runtime intercepted handlers folded into startup opcode table.
+    OtherGosub,
+    OtherReturn,
+    OtherProduct,
+    OtherTextFile,
     /// 手册有页的域命令(CG/SOUND/WINDOW/…)→ DomainCall 事件。
     Domain(Domain),
     /// 官方 0.495 分发表里映射到 `0x4634d8`(`xor eax,eax; ret`)的槽:
@@ -557,29 +562,42 @@ impl Vm {
         }
     }
 
+    /// Fold v555 `other` runtime command intercepts directly into `self.handler_of` at install time,
+    /// eliminating per-command string matching in `dispatch`.
+    pub(crate) fn apply_other_handlers(&mut self) {
+        let text_file = self.semantics().text == crate::semantics::TextMode::FileArray;
+        let textinfo_inert = self.semantics().textinfo == crate::semantics::TextInfoMode::Inert;
+        let len = self.handler_of.len();
+        for opcode in 0..len {
+            let Some(name) = self.tables.boot.yscm.command(opcode as u8).map(|c| c.name.as_str()) else {
+                continue;
+            };
+            match name {
+                "GOSUB" => self.handler_of[opcode] = HandlerKind::OtherGosub,
+                "RETURN" => self.handler_of[opcode] = HandlerKind::OtherReturn,
+                "PRODUCT" => self.handler_of[opcode] = HandlerKind::OtherProduct,
+                "TEXT" if text_file => self.handler_of[opcode] = HandlerKind::OtherTextFile,
+                "TEXTINFO" if textinfo_inert => self.handler_of[opcode] = HandlerKind::Noop,
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn dispatch(
         &mut self,
         st: &mut ExecState,
         task: &mut crate::task::TaskNode,
         cmd: &Cmd,
     ) -> Result<StepOutcome, VmError> {
-        // 启动期解析的 opcode → 处理器表(见 `build_handler_table`)。
+        // 启动期解析的 opcode → 处理器表(见 `build_handler_table` / `apply_other_handlers`)。
         let kind = self
             .handler_of
             .get(cmd.opcode as usize)
             .copied()
             .unwrap_or(HandlerKind::Unknown);
-        // 统一事件:尽量把每个窗口求值结果作为参数记录(失败则省略该窗口,
-        // 真正的失败会在处理器里以 Diag 报出)。控制流窗口(跳转目标)是
-        // 「length 字段 = 组号」而不是表达式,所以只记录成功求值者。
-        // `record_events=false` 时跳过(热路径最大开销;Diag 不受影响)。
-        //
-        // #38:域命令的 `DomainCall` 与 `Command` 事件用的是**同一批**窗口
-        // 求值结果;两次事件之间没有状态变化,因此这里只求值一次:Command
-        // 拿一份副本,`DomainCall` 复用原件(旧实现整条命令求值两遍)。
-        let reuse_for_domain = self.domain_uses_generic_args(kind, cmd);
         let mut domain_args: Option<Vec<ArgValue>> = None;
         if self.record_events {
+            let reuse_for_domain = self.domain_uses_generic_args(kind, cmd);
             let args = self.eval_arg_windows(st, cmd);
             let for_command = if reuse_for_domain {
                 domain_args = Some(args.clone());
@@ -588,16 +606,15 @@ impl Vm {
                 args
             };
             self.record_command(st, cmd, for_command);
-        } else {
-            self.record_command(st, cmd, Vec::new());
-        }
-
-        // 独立运行面(精确 555 安装):先拦截商业分支命令;None 交回共享旧路径。
-        if let Some(result) = self.other_intercept_command(st, cmd) {
-            return result;
+        } else if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+            *hit += 1;
         }
 
         match kind {
+            HandlerKind::OtherGosub => self.other_op_gosub(st, cmd),
+            HandlerKind::OtherReturn => self.other_op_return(st, cmd),
+            HandlerKind::OtherProduct => self.op_product(st, cmd),
+            HandlerKind::OtherTextFile => self.other_op_text_file(st, cmd),
             HandlerKind::Gosub => self.op_gosub(st, cmd),
             HandlerKind::Return => self.op_return(st, cmd),
             HandlerKind::Go => self.op_go(st, cmd),

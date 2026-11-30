@@ -12,7 +12,7 @@ impl Vm {
     /// `LET`:手册 `variable/let.html`;引擎 §3.17(opcode 54)+ §3.10。
     ///
     /// 复合赋值码在窗口 `slot` 高字节(语料实测 0..8;`tag>>24` 同源)。
-    pub(super) fn op_let(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(crate) fn op_let(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
         if cmd.windows.len() != 2 {
             return Err(diag::fatal(
                 code::rt::CMD_WINDOWS,
@@ -20,6 +20,102 @@ impl Vm {
                 format!("LET 窗口数 {} != 2", cmd.windows.len()),
             )
             .into());
+        }
+        // Super-fast path for scalar and 1D/2D integer array non-system, non-legacy variable
+        // assignments: bypasses LValue/SmallVec construction, canonical_var, and sysvar checks.
+        if let Some(plan) = &cmd.windows[0].lvalue_plan {
+            if plan.var.id >= self.sys_count
+                && matches!(plan.var.space, VarSpace::At | VarSpace::Dollar)
+            {
+                let var = plan.var;
+                let code = (cmd.windows[0].rec.slot >> 8) as u8;
+                if plan.indices.is_empty() {
+                    match self.eval_window_raw(st, &cmd.windows[1])? {
+                        Ok(rhs_i) => {
+                            if self.store.write_scalar_int_op(var, code, rhs_i)? {
+                                return Ok(StepOutcome::Continue);
+                            }
+                            let rhs = Value::Int(rhs_i);
+                            if code == 0 {
+                                self.store.write_owned(var, &[], rhs)?;
+                            } else {
+                                let cur = self.store.read(var, &[])?;
+                                let value = compound(code, &cur, &rhs)?;
+                                self.store.write_owned(var, &[], value)?;
+                            }
+                        }
+                        Err(rhs) => {
+                            if code == 0 {
+                                self.store.write_owned(var, &[], rhs)?;
+                            } else {
+                                let cur = self.store.read(var, &[])?;
+                                let value = compound(code, &cur, &rhs)?;
+                                self.store.write_owned(var, &[], value)?;
+                            }
+                        }
+                    }
+                    return Ok(StepOutcome::Continue);
+                } else if plan.indices.len() == 1 {
+                    if let Some(i0) = self.eval_index_int_fast(st, plan.indices[0])? {
+                        match self.eval_window_raw(st, &cmd.windows[1])? {
+                            Ok(rhs_i) => {
+                                if self.store.write_array_int_op(var, &[i0], code, rhs_i)? {
+                                    return Ok(StepOutcome::Continue);
+                                }
+                                let rhs = Value::Int(rhs_i);
+                                if code == 0 {
+                                    self.store.write_owned(var, &[i0], rhs)?;
+                                } else {
+                                    let cur = self.store.read(var, &[i0])?;
+                                    let value = compound(code, &cur, &rhs)?;
+                                    self.store.write_owned(var, &[i0], value)?;
+                                }
+                            }
+                            Err(rhs) => {
+                                if code == 0 {
+                                    self.store.write_owned(var, &[i0], rhs)?;
+                                } else {
+                                    let cur = self.store.read(var, &[i0])?;
+                                    let value = compound(code, &cur, &rhs)?;
+                                    self.store.write_owned(var, &[i0], value)?;
+                                }
+                            }
+                        }
+                        return Ok(StepOutcome::Continue);
+                    }
+                } else if plan.indices.len() == 2 {
+                    if let (Some(i0), Some(i1)) = (
+                        self.eval_index_int_fast(st, plan.indices[0])?,
+                        self.eval_index_int_fast(st, plan.indices[1])?,
+                    ) {
+                        match self.eval_window_raw(st, &cmd.windows[1])? {
+                            Ok(rhs_i) => {
+                                if self.store.write_array_int_op(var, &[i0, i1], code, rhs_i)? {
+                                    return Ok(StepOutcome::Continue);
+                                }
+                                let rhs = Value::Int(rhs_i);
+                                if code == 0 {
+                                    self.store.write_owned(var, &[i0, i1], rhs)?;
+                                } else {
+                                    let cur = self.store.read(var, &[i0, i1])?;
+                                    let value = compound(code, &cur, &rhs)?;
+                                    self.store.write_owned(var, &[i0, i1], value)?;
+                                }
+                            }
+                            Err(rhs) => {
+                                if code == 0 {
+                                    self.store.write_owned(var, &[i0, i1], rhs)?;
+                                } else {
+                                    let cur = self.store.read(var, &[i0, i1])?;
+                                    let value = compound(code, &cur, &rhs)?;
+                                    self.store.write_owned(var, &[i0, i1], value)?;
+                                }
+                            }
+                        }
+                        return Ok(StepOutcome::Continue);
+                    }
+                }
+            }
         }
         let mut lval = self.eval_lvalue_window(st, &cmd.windows[0])?;
         // ERIS 旧式空间按 id 的声明类型归一化;其它未知前缀挂号继续(DIV-RT-017)。
@@ -314,36 +410,28 @@ impl Vm {
                         return Ok(StepOutcome::Continue);
                     }
                     let idx = (n - 1) as usize;
-                    let task = self.current_task().to_string();
-                    let frame = self
-                        .other
-                        .as_ref()
-                        .and_then(|s| s.gosub_frames.get(&task))
-                        .and_then(|f| f.last());
-                    let Some(frame) = frame else {
-                        self.report(diag::recoverable(
-                            code::rt::SYSVAR_WRITE,
-                            Boundary::Script,
-                            "_PINT 写入时不在 GOSUB 帧内(官方 0x18b1e)",
-                        ));
-                        return Ok(StepOutcome::Continue);
+                    let cur = {
+                        let Some(frame) = st.other_frames.last() else {
+                            self.report(diag::recoverable(
+                                code::rt::SYSVAR_WRITE,
+                                Boundary::Script,
+                                "_PINT 写入时不在 GOSUB 帧内(官方 0x18b1e)",
+                            ));
+                            return Ok(StepOutcome::Continue);
+                        };
+                        frame.get_arg_int(idx)
                     };
-                    let cur = frame.args_int[idx].clone().unwrap_or(Value::Int(0));
                     let rhs = self.eval_window(st, &cmd.windows[1])?;
                     self.note_lossy_int_rhs("_PINT", &rhs);
-                    let rhs = Value::Int(rhs.to_int_lossy());
+                    let rhs_i = rhs.to_int_lossy();
                     let op = (cmd.windows[0].rec.slot >> 8) as u8;
-                    let value = if op == 0 {
-                        rhs
+                    let value_i = if op == 0 {
+                        rhs_i
                     } else {
-                        compound(op, &cur, &rhs)?
+                        compound(op, &Value::Int(cur), &Value::Int(rhs_i))?.to_int_lossy()
                     };
-                    if let Some(state) = self.other.as_mut() {
-                        if let Some(frame) =
-                            state.gosub_frames.get_mut(&task).and_then(|f| f.last_mut())
-                        {
-                            frame.args_int[idx] = Some(value);
-                        }
+                    if let Some(frame) = st.other_frames.last_mut() {
+                        frame.set_arg_int(idx, value_i);
                     }
                     return Ok(StepOutcome::Continue);
                 }
@@ -369,15 +457,31 @@ impl Vm {
             )
             .into());
         }
-        let rhs = self.eval_window(st, &cmd.windows[1])?;
         let code = (cmd.windows[0].rec.slot >> 8) as u8;
-        if code == 0 {
-            // RHS 已是 owned:串槽赋值直接搬字节(#80)。
-            self.store.write_owned(lval.var, &lval.indices, rhs)?;
-        } else {
-            let cur = self.read_lvalue(&lval)?;
-            let value = compound(code, &cur, &rhs)?;
-            self.store.write(lval.var, &lval.indices, &value)?;
+        match self.eval_window_raw(st, &cmd.windows[1])? {
+            Ok(rhs_i) => {
+                if self.store.write_int_op(lval.var, &lval.indices, code, rhs_i)? {
+                    return Ok(StepOutcome::Continue);
+                }
+                let rhs = Value::Int(rhs_i);
+                if code == 0 {
+                    self.store.write_owned(lval.var, &lval.indices, rhs)?;
+                } else {
+                    let cur = self.read_lvalue(&lval)?;
+                    let value = compound(code, &cur, &rhs)?;
+                    self.store.write_owned(lval.var, &lval.indices, value)?;
+                }
+            }
+            Err(rhs) => {
+                if code == 0 {
+                    // RHS 已是 owned:串槽赋值直接搬字节(#80)。
+                    self.store.write_owned(lval.var, &lval.indices, rhs)?;
+                } else {
+                    let cur = self.read_lvalue(&lval)?;
+                    let value = compound(code, &cur, &rhs)?;
+                    self.store.write_owned(lval.var, &lval.indices, value)?;
+                }
+            }
         }
         Ok(StepOutcome::Continue)
     }
@@ -386,30 +490,92 @@ impl Vm {
     ///
     /// 声明窗口 = 变量引用(数组时末条 `0x29` 前是各维长度);
     /// 初始值窗口 = 表达式(缺省 = 类型零值,手册「初期値を省略した場合０」)。
-    pub(super) fn op_declare(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(crate) fn op_declare(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
         if cmd.windows.is_empty() {
             return Err(windows_error(cmd, "声明命令缺少变量窗口").into());
         }
-        let ty = match cmd.name.as_str() {
+        let ty = cmd.decl_ty.unwrap_or_else(|| match cmd.name.as_str() {
             "INT" | "S_INT" => ElemType::Int,
             "FLT" | "S_FLT" => ElemType::Float,
             "STR" | "S_STR" => ElemType::Str,
             _ => unreachable!(),
-        };
-        let target = self.decl_target(st, &cmd.windows[0])?;
+        });
+        if ty == ElemType::Int {
+            if let Some(plan) = &cmd.windows[0].lvalue_plan {
+                if plan.indices.is_empty() {
+                    let decl_target = plan.var;
+                    match cmd.windows.get(1) {
+                        None => {
+                            self.store.reset_declared_scalar_int(decl_target, 0);
+                            return Ok(StepOutcome::Continue);
+                        }
+                        Some(w) if w.payload.is_empty() => {
+                            self.store.reset_declared_scalar_int(decl_target, 0);
+                            return Ok(StepOutcome::Continue);
+                        }
+                        Some(w) => {
+                            let string_array_ref = self.semantics().ref_int_param
+                                == crate::semantics::RefIntParamMode::SlotId
+                                && w.lvalue_plan.as_ref().is_some_and(|p| !p.indices.is_empty());
+                            if !string_array_ref {
+                                match self.eval_window_raw(st, w)? {
+                                    Ok(init_i) => {
+                                        self.store.reset_declared_scalar_int(decl_target, init_i);
+                                        return Ok(StepOutcome::Continue);
+                                    }
+                                    Err(init) => {
+                                        self.store.reset_declared(decl_target, ty, &[], &init);
+                                        return Ok(StepOutcome::Continue);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let lv_decl = self.eval_lvalue_window(st, &cmd.windows[0])?;
+        let decl_target = lv_decl.var;
+        // Fast path for scalar INT declarations (hottest declaration op in tight loops).
+        if ty == ElemType::Int && lv_decl.indices.is_empty() {
+            match cmd.windows.get(1) {
+                None => {
+                    self.store.reset_declared_scalar_int(decl_target, 0);
+                    return Ok(StepOutcome::Continue);
+                }
+                Some(w) if w.payload.is_empty() => {
+                    self.store.reset_declared_scalar_int(decl_target, 0);
+                    return Ok(StepOutcome::Continue);
+                }
+                Some(w) => {
+                    let string_array_ref = self.semantics().ref_int_param
+                        == crate::semantics::RefIntParamMode::SlotId
+                        && w.lvalue_plan.as_ref().is_some_and(|p| !p.indices.is_empty());
+                    if !string_array_ref {
+                        match self.eval_window_raw(st, w)? {
+                            Ok(init_i) => {
+                                self.store.reset_declared_scalar_int(decl_target, init_i);
+                                return Ok(StepOutcome::Continue);
+                            }
+                            Err(init) => {
+                                self.store.reset_declared(decl_target, ty, &[], &init);
+                                return Ok(StepOutcome::Continue);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let dims: smallvec::SmallVec<[usize; 8]> =
-            target.iter().map(|&d| d.max(0) as usize).collect();
+            lv_decl.indices.iter().map(|&d| d.max(0) as usize).collect();
         let init = match cmd.windows.get(1) {
             Some(w) if !w.payload.is_empty() => {
                 // v555: `INT @p = $array[0]` 用作「取字符串数组的槽号」。
-                // 官方剧本加载器 (es_scenario_load.yst pc10) 把三份行
-                // 数组的槽号存进 INT,再用 `_STR(slot, i)` 合并;若按
-                // 字符串值解析会得到 0/指针,merge 直接失效。
-                // 只改**字符串数组引用**;数值数组仍按值求。
+                // 只有带下标的数组引用才需要走 `eval_lvalue_window`,标量免重复求值。
                 let string_array_ref = ty == ElemType::Int
                     && self.semantics().ref_int_param
                         == crate::semantics::RefIntParamMode::SlotId
-                    && w.lvalue_plan.is_some();
+                    && w.lvalue_plan.as_ref().is_some_and(|p| !p.indices.is_empty());
                 if string_array_ref {
                     let lv = self.eval_lvalue_window(st, w)?;
                     let slot_ty = self.store.slot(lv.var).map(|s| s.ty);
@@ -438,21 +604,9 @@ impl Vm {
         // 复用已有槽存储:同型同维时只重置元素值(可观察状态与 `declare`
         // 一致,见 `VariableStore::reset_declared` 文档);循环里反复声明同一
         // 变量时不再每轮重建两个 `Vec` + 一次哈希重插。
-        let decl_target = target_var(&cmd.windows[0])?;
         self.store
             .reset_declared(decl_target, ty, &dims, &init);
         Ok(StepOutcome::Continue)
-    }
-
-    /// 声明命令的变量窗口:引用 + 可选各维长度。
-    pub(super) fn decl_target(
-        &mut self,
-        st: &ExecState,
-        w: &CmdWindow,
-    ) -> Result<smallvec::SmallVec<[i64; 4]>, VmError> {
-        // 单条变量指令 = 标量;含 `0x29` = 数组(前导值 = 各维长度)。
-        let lv = self.eval_lvalue_window(st, w)?;
-        Ok(lv.indices)
     }
 
     /// `VARINFO`:手册 `variable/varinfo.html`;引擎 §3.21。
@@ -496,8 +650,11 @@ impl Vm {
                 0 => set = Some(self.eval_lvalue_window(st, w)?),
                 1 => target = Some(self.eval_lvalue_window(st, w)?),
                 slot => {
-                    let v = self.eval_window_ref(st, w)?;
-                    if let Some(n) = v.as_int() {
+                    let int_opt = match self.eval_window_raw(st, w)? {
+                        Ok(n) => Some(n),
+                        Err(v) => v.as_int(),
+                    };
+                    if let Some(n) = int_opt {
                         flags.push((slot, n));
                         // 「查询项」= 置位的旗标参数,**排除辅助参数**
                         // (`INT`/`FLT`/`STR` 是 SEARCH 的针值,`NO` 是起始
@@ -607,25 +764,49 @@ impl Vm {
                 }
             }
             Some("LENGTH") => {
-                // 保留 SET 里写的下标(`$_PSTR(1)` 的 `(1)`);无下标才用 0 号元素。
-                let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
-                    smallvec::smallvec![0; shape.1.len()]
-                } else {
-                    set.indices.clone()
-                };
-                let v = self.read_var(st, set_var, &idx)?;
-                match v {
-                    Value::Str(bytes) => Value::Int(str_char_count_with(
-                        self.script_text_codec(st.script_id),
-                        &bytes,
-                    ) as i64),
-                    other => {
+                // Zero-copy string borrow for user Str variables (avoids cloning whole strings).
+                let canon = self.canonical_var(set_var);
+                if canon.id >= self.sys_count {
+                    if let Some(bytes) = self.store.read_str(canon, &set.indices)? {
+                        Value::Int(str_char_count_with(
+                            self.script_text_codec(st.script_id),
+                            bytes,
+                        ) as i64)
+                    } else {
+                        let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
+                            smallvec::smallvec![0; shape.1.len()]
+                        } else {
+                            set.indices.clone()
+                        };
+                        let v = self.read_var(st, set_var, &idx)?;
                         return Err(diag::fatal(
                             code::rt::VAR_TYPE,
                             Boundary::Script,
-                            format!("VARINFO LENGTH 需要字符串变量,得到 {}", other.type_name()),
+                            format!("VARINFO LENGTH 需要字符串变量,得到 {}", v.type_name()),
                         )
-                        .into())
+                        .into());
+                    }
+                } else {
+                    // 保留 SET 里写的下标(`$_PSTR(1)` 的 `(1)`);无下标才用 0 号元素。
+                    let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
+                        smallvec::smallvec![0; shape.1.len()]
+                    } else {
+                        set.indices.clone()
+                    };
+                    let v = self.read_var(st, set_var, &idx)?;
+                    match v {
+                        Value::Str(bytes) => Value::Int(str_char_count_with(
+                            self.script_text_codec(st.script_id),
+                            &bytes,
+                        ) as i64),
+                        other => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                format!("VARINFO LENGTH 需要字符串变量,得到 {}", other.type_name()),
+                            )
+                            .into())
+                        }
                     }
                 }
             }
@@ -637,36 +818,69 @@ impl Vm {
             // `_strtype` 的注释与返回值(1=半角/2=全角)与此一致。
             // 手册无页 ⇒ fixed(no-manual)。
             Some("STRTYPE") => {
-                let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
-                    smallvec::smallvec![0; shape.1.len()]
-                } else {
-                    set.indices.clone()
-                };
-                let v = self.read_var(st, set_var, &idx)?;
-                match v {
-                    Value::Str(bytes) if bytes.is_empty() => {
-                        return Err(diag::fatal(
-                            code::rt::VAR_TYPE,
-                            Boundary::Script,
-                            "VARINFO STRTYPE: 字符串为空(官方处理体首字节为 0 时报错 \
-                             0x18c4a 并返回 -1;REA 0x45674e)",
-                        )
-                        .into())
-                    }
-                    Value::Str(bytes) => {
+                let canon = self.canonical_var(set_var);
+                if canon.id >= self.sys_count {
+                    if let Some(bytes) = self.store.read_str(canon, &set.indices)? {
+                        if bytes.is_empty() {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                "VARINFO STRTYPE: 字符串为空(官方处理体首字节为 0 时报错 \
+                                 0x18c4a 并返回 -1;REA 0x45674e)",
+                            )
+                            .into());
+                        }
                         Value::Int(if self.script_text_codec(st.script_id).is_lead(bytes[0]) {
                             2
                         } else {
                             1
                         })
-                    }
-                    other => {
+                    } else {
+                        let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
+                            smallvec::smallvec![0; shape.1.len()]
+                        } else {
+                            set.indices.clone()
+                        };
+                        let v = self.read_var(st, set_var, &idx)?;
                         return Err(diag::fatal(
                             code::rt::VAR_TYPE,
                             Boundary::Script,
-                            format!("VARINFO STRTYPE 需要字符串变量,得到 {}", other.type_name()),
+                            format!("VARINFO STRTYPE 需要字符串变量,得到 {}", v.type_name()),
                         )
-                        .into())
+                        .into());
+                    }
+                } else {
+                    let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
+                        smallvec::smallvec![0; shape.1.len()]
+                    } else {
+                        set.indices.clone()
+                    };
+                    let v = self.read_var(st, set_var, &idx)?;
+                    match v {
+                        Value::Str(bytes) if bytes.is_empty() => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                "VARINFO STRTYPE: 字符串为空(官方处理体首字节为 0 时报错 \
+                                 0x18c4a 并返回 -1;REA 0x45674e)",
+                            )
+                            .into())
+                        }
+                        Value::Str(bytes) => {
+                            Value::Int(if self.script_text_codec(st.script_id).is_lead(bytes[0]) {
+                                2
+                            } else {
+                                1
+                            })
+                        }
+                        other => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                format!("VARINFO STRTYPE 需要字符串变量,得到 {}", other.type_name()),
+                            )
+                            .into())
+                        }
                     }
                 }
             }
@@ -675,35 +889,70 @@ impl Vm {
             // (`"你"` → 0xE4BDA0),与脚本里的 0xE2809C/0xEFBC81 比较式
             // 一致;空串 → 0。仅 UTF-8 执行路线启用(见上方 `utf8_active`)。
             Some("UTF8CODE") => {
-                let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
-                    smallvec::smallvec![0; shape.1.len()]
-                } else {
-                    set.indices.clone()
-                };
-                let v = self.read_var(st, set_var, &idx)?;
-                match v {
-                    Value::Str(bytes) if bytes.is_empty() => Value::Int(0),
-                    Value::Str(bytes) => {
-                        let width = yu_format::Codec::Utf8
-                            .next_char(&bytes, 0)
-                            .map_or(1, |(_, width)| width)
-                            .min(bytes.len());
-                        let mut code: i64 = 0;
-                        for byte in &bytes[..width] {
-                            code = (code << 8) | i64::from(*byte);
+                let canon = self.canonical_var(set_var);
+                if canon.id >= self.sys_count {
+                    if let Some(bytes) = self.store.read_str(canon, &set.indices)? {
+                        if bytes.is_empty() {
+                            Value::Int(0)
+                        } else {
+                            let width = yu_format::Codec::Utf8
+                                .next_char(bytes, 0)
+                                .map_or(1, |(_, width)| width)
+                                .min(bytes.len());
+                            let mut code: i64 = 0;
+                            for byte in &bytes[..width] {
+                                code = (code << 8) | i64::from(*byte);
+                            }
+                            Value::Int(code)
                         }
-                        Value::Int(code)
-                    }
-                    other => {
+                    } else {
+                        let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
+                            smallvec::smallvec![0; shape.1.len()]
+                        } else {
+                            set.indices.clone()
+                        };
+                        let v = self.read_var(st, set_var, &idx)?;
                         return Err(diag::fatal(
                             code::rt::VAR_TYPE,
                             Boundary::Script,
                             format!(
                                 "VARINFO UTF8CODE 需要字符串变量,得到 {}",
-                                other.type_name()
+                                v.type_name()
                             ),
                         )
-                        .into())
+                        .into());
+                    }
+                } else {
+                    let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
+                        smallvec::smallvec![0; shape.1.len()]
+                    } else {
+                        set.indices.clone()
+                    };
+                    let v = self.read_var(st, set_var, &idx)?;
+                    match v {
+                        Value::Str(bytes) if bytes.is_empty() => Value::Int(0),
+                        Value::Str(bytes) => {
+                            let width = yu_format::Codec::Utf8
+                                .next_char(&bytes, 0)
+                                .map_or(1, |(_, width)| width)
+                                .min(bytes.len());
+                            let mut code: i64 = 0;
+                            for byte in &bytes[..width] {
+                                code = (code << 8) | i64::from(*byte);
+                            }
+                            Value::Int(code)
+                        }
+                        other => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                format!(
+                                    "VARINFO UTF8CODE 需要字符串变量,得到 {}",
+                                    other.type_name()
+                                ),
+                            )
+                            .into())
+                        }
                     }
                 }
             }
@@ -726,43 +975,81 @@ impl Vm {
                     );
                     return Ok(StepOutcome::Continue);
                 }
-                let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
-                    smallvec::smallvec![0; shape.1.len()]
-                } else {
-                    set.indices.clone()
-                };
-                let v = self.read_var(st, set_var, &idx)?;
-                match v {
-                    Value::Str(bytes) if bytes.is_empty() => Value::Int(0),
-                    Value::Str(bytes) => {
-                        let first = bytes[0];
-                        let codec = self.script_text_codec(st.script_id);
-                        if codec.is_lead(first) {
-                            // 汉化补丁兼容(启动期自检,见
-                            // `Vm::detect_legacy_cp932_lexer`):补丁 exe
-                            // 把 SJISCODE 改成 CP932 范围内伪码,让仍按
-                            // CP932 前导范围编译的剧本词法器把 GBK/Big5
-                            // 汉字当成词。
-                            if let Some(fake) = self.sjis_lead_remap {
-                                Value::Int(i64::from(fake))
-                            } else {
-                                let trail = bytes.get(1).copied().unwrap_or(0);
-                                Value::Int((i64::from(first) << 8) | i64::from(trail))
-                            }
+                let canon = self.canonical_var(set_var);
+                if canon.id >= self.sys_count {
+                    if let Some(bytes) = self.store.read_str(canon, &set.indices)? {
+                        if bytes.is_empty() {
+                            Value::Int(0)
                         } else {
-                            Value::Int(i64::from(first))
+                            let first = bytes[0];
+                            let codec = self.script_text_codec(st.script_id);
+                            if codec.is_lead(first) {
+                                if let Some(fake) = self.sjis_lead_remap {
+                                    Value::Int(i64::from(fake))
+                                } else {
+                                    let trail = bytes.get(1).copied().unwrap_or(0);
+                                    Value::Int((i64::from(first) << 8) | i64::from(trail))
+                                }
+                            } else {
+                                Value::Int(i64::from(first))
+                            }
                         }
-                    }
-                    other => {
+                    } else {
+                        let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
+                            smallvec::smallvec![0; shape.1.len()]
+                        } else {
+                            set.indices.clone()
+                        };
+                        let v = self.read_var(st, set_var, &idx)?;
                         return Err(diag::fatal(
                             code::rt::VAR_TYPE,
                             Boundary::Script,
                             format!(
                                 "VARINFO SJISCODE 需要字符串变量,得到 {}",
-                                other.type_name()
+                                v.type_name()
                             ),
                         )
-                        .into())
+                        .into());
+                    }
+                } else {
+                    let idx: smallvec::SmallVec<[i64; 4]> = if set.indices.is_empty() {
+                        smallvec::smallvec![0; shape.1.len()]
+                    } else {
+                        set.indices.clone()
+                    };
+                    let v = self.read_var(st, set_var, &idx)?;
+                    match v {
+                        Value::Str(bytes) if bytes.is_empty() => Value::Int(0),
+                        Value::Str(bytes) => {
+                            let first = bytes[0];
+                            let codec = self.script_text_codec(st.script_id);
+                            if codec.is_lead(first) {
+                                // 汉化补丁兼容(启动期自检,见
+                                // `Vm::detect_legacy_cp932_lexer`):补丁 exe
+                                // 把 SJISCODE 改成 CP932 范围内伪码,让仍按
+                                // CP932 前导范围编译的剧本词法器把 GBK/Big5
+                                // 汉字当成词。
+                                if let Some(fake) = self.sjis_lead_remap {
+                                    Value::Int(i64::from(fake))
+                                } else {
+                                    let trail = bytes.get(1).copied().unwrap_or(0);
+                                    Value::Int((i64::from(first) << 8) | i64::from(trail))
+                                }
+                            } else {
+                                Value::Int(i64::from(first))
+                            }
+                        }
+                        other => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                format!(
+                                    "VARINFO SJISCODE 需要字符串变量,得到 {}",
+                                    other.type_name()
+                                ),
+                            )
+                            .into())
+                        }
                     }
                 }
             }
@@ -868,11 +1155,12 @@ impl Vm {
                 .into())
             }
         };
-        // 官方 `STRTYPE` 分支按 **LET 当前类型**写回(0x4563e8:INT→整数、
-        // FLT→浮点);其余查询项走同一公共出口。内核 `Value` 是动态类型,
-        // 这里按目标变量当前类型把整数结果转成浮点,避免把 FLT 目标重标成
-        // INT(0.495 处理体逐分支核对)。
+        // Fast single-lookup Int write when target is a user Int variable.
         if let (Value::Int(n), Some(t)) = (&result_val, &target) {
+            let tvar = self.canonical_var(t.var);
+            if tvar.id >= self.sys_count && self.store.write_int_op(tvar, &t.indices, 0, *n)? {
+                return Ok(StepOutcome::Continue);
+            }
             if matches!(self.var_shape(t.var), Some((ElemType::Float, _))) {
                 result_val = Value::Float(*n as f64);
             }
@@ -950,8 +1238,11 @@ impl Vm {
                 0 => set = Some(self.eval_lvalue_window(st, w)?),
                 1 => letv = Some(self.eval_lvalue_window(st, w)?),
                 slot => {
-                    let v = self.eval_window_ref(st, w)?;
-                    if let Some(n) = v.as_int() {
+                    let int_opt = match self.eval_window_raw(st, w)? {
+                        Ok(n) => Some(n),
+                        Err(v) => v.as_int(),
+                    };
+                    if let Some(n) = int_opt {
                         flags.push((slot, n));
                     }
                 }
@@ -1145,48 +1436,71 @@ impl Vm {
         let target = letv.or(set_lvalue).ok_or_else(|| {
             diag::fatal(code::rt::CMD_SLOT, Boundary::Script, "VARACT 缺 SET/LET")
         })?;
-        let src = self.read_var(st, set_var, &set.indices)?;
-        let Value::Str(bytes) = src else {
-            return Err(diag::fatal(
-                code::rt::VAR_TYPE,
-                Boundary::Script,
-                "VARACT 字符串加工需要字符串源变量",
-            )
-            .into());
-        };
-        let out;
         let codec = self.script_text_codec(st.script_id);
-        self.varact_bytes = self.varact_bytes.saturating_add(bytes.len() as u64);
+        // Zero-copy string borrow for user Str variables: avoids cloning multi-KB source strings
+        // on every `VARACT[COPY/CUT/...]` iteration in script lexers.
+        let owned_fallback: Vec<u8>;
+        let bytes: &[u8] = {
+            let canon = self.canonical_var(set_var);
+            if canon.id >= self.sys_count {
+                match self.store.read_str(canon, &set.indices)? {
+                    Some(slice) => slice,
+                    None => {
+                        return Err(diag::fatal(
+                            code::rt::VAR_TYPE,
+                            Boundary::Script,
+                            "VARACT 字符串加工需要字符串源变量",
+                        )
+                        .into());
+                    }
+                }
+            } else {
+                let src = self.read_var(st, set_var, &set.indices)?;
+                let Value::Str(b) = src else {
+                    return Err(diag::fatal(
+                        code::rt::VAR_TYPE,
+                        Boundary::Script,
+                        "VARACT 字符串加工需要字符串源变量",
+                    )
+                    .into());
+                };
+                owned_fallback = b;
+                owned_fallback.as_slice()
+            }
+        };
+        let src_len = bytes.len() as u64;
+        let op_idx: usize;
+        let out: Vec<u8>;
         if flag_slot(plan.copy_slot) || flag_slot(plan.cut_slot) {
             let pos = num(plan.pos_slot).max(1) as usize;
             let len = num(plan.length_slot).max(0) as usize;
-            out = if flag_slot(plan.copy_slot) {
-                self.varact_ops[0] = self.varact_ops[0].saturating_add(1);
-                copy_chars(&bytes, pos, len, codec)
+            if flag_slot(plan.copy_slot) {
+                op_idx = 0;
+                out = copy_chars(bytes, pos, len, codec);
             } else {
-                self.varact_ops[1] = self.varact_ops[1].saturating_add(1);
-                cut_chars(&bytes, pos, len, codec)
-            };
+                op_idx = 1;
+                out = cut_chars(bytes, pos, len, codec);
+            }
         } else if flag_slot(plan.upper_slot) {
-            self.varact_ops[2] = self.varact_ops[2].saturating_add(1);
-            out = ascii_case(&bytes, true, codec);
+            op_idx = 2;
+            out = ascii_case(bytes, true, codec);
         } else if flag_slot(plan.upper2_slot) {
-            self.varact_ops[3] = self.varact_ops[3].saturating_add(1);
-            out = fullwidth_case(&bytes, true, codec);
+            op_idx = 3;
+            out = fullwidth_case(bytes, true, codec);
         } else if flag_slot(plan.lower_slot) {
-            self.varact_ops[4] = self.varact_ops[4].saturating_add(1);
-            out = ascii_case(&bytes, false, codec);
+            op_idx = 4;
+            out = ascii_case(bytes, false, codec);
         } else if flag_slot(plan.lower2_slot) {
-            self.varact_ops[5] = self.varact_ops[5].saturating_add(1);
-            out = fullwidth_case(&bytes, false, codec);
+            op_idx = 5;
+            out = fullwidth_case(bytes, false, codec);
         } else if flag_slot(plan.hantozen_slot) {
-            self.varact_ops[6] = self.varact_ops[6].saturating_add(1);
+            op_idx = 6;
             // 半角→全角:表/算法逐条见 `crate::case_tables`(0x4546aa..)。
-            out = crate::case_tables::hantozen_with(&bytes, codec);
+            out = crate::case_tables::hantozen_with(bytes, codec);
         } else if flag_slot(plan.zentohan_slot) {
-            self.varact_ops[7] = self.varact_ops[7].saturating_add(1);
+            op_idx = 7;
             // 全角→半角:0x4548cf.. / 0x46b395。
-            out = crate::case_tables::zentohan_with(&bytes, codec);
+            out = crate::case_tables::zentohan_with(bytes, codec);
         } else {
             return Err(diag::unimplemented(
                 code::rt::CMD_UNIMPLEMENTED,
@@ -1195,6 +1509,8 @@ impl Vm {
             )
             .into());
         }
+        self.varact_bytes = self.varact_bytes.saturating_add(src_len);
+        self.varact_ops[op_idx] = self.varact_ops[op_idx].saturating_add(1);
         self.write_target_owned(st, &target, Value::Str(out))?;
         Ok(StepOutcome::Continue)
     }
@@ -2105,7 +2421,7 @@ impl Vm {
     ///
     /// 不触碰 `next_voice`(引擎装载器不写 `task+0x10`)与 TINT/TFLT/TSTR
     /// (TASK 参数落位,SCRIPTPOS 不序列化)。
-    pub(super) fn apply_scriptpos(exec: &mut ExecState, sp: scriptpos::ScriptPos, sid: u32) {
+    pub(crate) fn apply_scriptpos(exec: &mut ExecState, sp: scriptpos::ScriptPos, sid: u32) {
         // 约定:进入本函数的 `ScriptPos` 已是**内核单位**(组下标);
         // 线上 code 偏移 → 组下标的换算在 `decode_scriptpos_compat` 完成
         // (那里能拿到表,这里只做执行位落地)。
@@ -2146,6 +2462,11 @@ impl Vm {
             f.if_depth = e.if_depth as usize;
             f.loop_depth = e.loop_depth as usize;
             exec.frames.push(f);
+        }
+        exec.other_frames.clear();
+        if !sp.gosub_entries.is_empty() {
+            exec.other_frames
+                .resize_with(exec.frames.len(), crate::other::gosub::GosubFrame::default);
         }
     }
 

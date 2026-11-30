@@ -31,8 +31,10 @@ pub mod tuning;
 pub use cache::{ImageCacheKey, ImageOpSig, ImageSource, SizeKey, SizeSource};
 pub use tuning::{PngBackend, RenderTuning};
 pub use report::{RenderPhases, RenderReport, SkippedOp};
-pub use scale::scale_region;
-pub use surface::{blit, blit_rgba, Surface};
+pub use scale::{
+    bilinear_lerp_px, lerp_px_1d, nonzero_rgba_bounds_in, scale_region, scale_region_rgba,
+};
+pub use surface::{alloc_filled_rgba, blit, blit_rgba, fill_rgba_pattern, AlphaMeta, Surface};
 
 /// 快照像素的按需来源(SAVE[ID] 命令时刻读回上一帧快照)。
 ///

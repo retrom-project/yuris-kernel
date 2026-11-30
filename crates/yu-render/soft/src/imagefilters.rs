@@ -131,9 +131,74 @@ pub fn apply_akarusa(texture: &mut Texture, value: i64) {
     // `SET >= 0x80` 分支查 `DAT_00689e60[SET + px]`,该表逐项等于
     // `clamp(i - 0x80, 0, 255)`(运行时读官方进程内存 400 项零偏差)。
     let off = (value as i32) - 0x80;
-    for px in texture.rgba.chunks_exact_mut(4) {
-        for c in 0..3 {
-            px[c] = (i32::from(px[c]) + off).clamp(0, 255) as u8;
+    if off == 0 {
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            u32x4, u32x4_extract_lane, u32x4_splat, u8x16_add_sat, u8x16_sub_sat,
+        };
+        let mag = off.unsigned_abs().min(255) as u8;
+        let delta_px = u32::from_ne_bytes([mag, mag, mag, 0]);
+        let delta = u32x4_splat(delta_px);
+        let (chunks, rem) = texture.rgba.as_chunks_mut::<16>();
+        if off > 0 {
+            for c in chunks {
+                let v = u32x4(
+                    u32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
+                    u32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+                    u32::from_ne_bytes([c[8], c[9], c[10], c[11]]),
+                    u32::from_ne_bytes([c[12], c[13], c[14], c[15]]),
+                );
+                let o = u8x16_add_sat(v, delta);
+                c[0..4].copy_from_slice(&u32x4_extract_lane::<0>(o).to_ne_bytes());
+                c[4..8].copy_from_slice(&u32x4_extract_lane::<1>(o).to_ne_bytes());
+                c[8..12].copy_from_slice(&u32x4_extract_lane::<2>(o).to_ne_bytes());
+                c[12..16].copy_from_slice(&u32x4_extract_lane::<3>(o).to_ne_bytes());
+            }
+            for px in rem.chunks_exact_mut(4) {
+                px[0] = px[0].saturating_add(mag);
+                px[1] = px[1].saturating_add(mag);
+                px[2] = px[2].saturating_add(mag);
+            }
+        } else {
+            for c in chunks {
+                let v = u32x4(
+                    u32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
+                    u32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+                    u32::from_ne_bytes([c[8], c[9], c[10], c[11]]),
+                    u32::from_ne_bytes([c[12], c[13], c[14], c[15]]),
+                );
+                let o = u8x16_sub_sat(v, delta);
+                c[0..4].copy_from_slice(&u32x4_extract_lane::<0>(o).to_ne_bytes());
+                c[4..8].copy_from_slice(&u32x4_extract_lane::<1>(o).to_ne_bytes());
+                c[8..12].copy_from_slice(&u32x4_extract_lane::<2>(o).to_ne_bytes());
+                c[12..16].copy_from_slice(&u32x4_extract_lane::<3>(o).to_ne_bytes());
+            }
+            for px in rem.chunks_exact_mut(4) {
+                px[0] = px[0].saturating_sub(mag);
+                px[1] = px[1].saturating_sub(mag);
+                px[2] = px[2].saturating_sub(mag);
+            }
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mag = off.unsigned_abs().min(255) as u8;
+        if off > 0 {
+            for px in texture.rgba.chunks_exact_mut(4) {
+                px[0] = px[0].saturating_add(mag);
+                px[1] = px[1].saturating_add(mag);
+                px[2] = px[2].saturating_add(mag);
+            }
+        } else {
+            for px in texture.rgba.chunks_exact_mut(4) {
+                px[0] = px[0].saturating_sub(mag);
+                px[1] = px[1].saturating_sub(mag);
+                px[2] = px[2].saturating_sub(mag);
+            }
         }
     }
 }
@@ -617,7 +682,20 @@ pub fn apply_bitwise(lower: &mut Texture, upper: &Texture, xor: bool) {
 
 /// 同 [`apply_bitwise`],上层按 `(dx, dy)` 落点贴到下层(见 [`apply_merge_at`])。
 pub fn apply_bitwise_at(lower: &mut Texture, upper: &Texture, xor: bool, dx: i64, dy: i64) {
-    let (uw, uh) = (upper.width as i64, upper.height as i64);
+    apply_bitwise_at_rgba(lower, upper.width, upper.height, &upper.rgba, xor, dx, dy);
+}
+
+/// Zero-copy slice variant of [`apply_bitwise_at`].
+pub fn apply_bitwise_at_rgba(
+    lower: &mut Texture,
+    upper_width: u32,
+    upper_height: u32,
+    upper_rgba: &[u8],
+    xor: bool,
+    dx: i64,
+    dy: i64,
+) {
+    let (uw, uh) = (upper_width as i64, upper_height as i64);
     if uw == 0 || uh == 0 || lower.width == 0 || lower.height == 0 {
         return;
     }
@@ -633,13 +711,13 @@ pub fn apply_bitwise_at(lower: &mut Texture, upper: &Texture, xor: bool, dx: i64
         for x in 0..w {
             let tx = x_start as u32 + x;
             let ty = y_start as u32 + y;
-            let ui = (((uy0 + y) * upper.width + (ux0 + x)) * 4) as usize;
+            let ui = (((uy0 + y) * upper_width + (ux0 + x)) * 4) as usize;
             let li = ((ty * lower.width + tx) * 4) as usize;
             for c in 0..3 {
                 lower.rgba[li + c] = if xor {
-                    lower.rgba[li + c] ^ upper.rgba[ui + c]
+                    lower.rgba[li + c] ^ upper_rgba[ui + c]
                 } else {
-                    lower.rgba[li + c] & upper.rgba[ui + c]
+                    lower.rgba[li + c] & upper_rgba[ui + c]
                 };
             }
         }
@@ -812,9 +890,35 @@ pub fn apply_merge_at_layers(
     src_layer_alpha: u32,
     dst_layer_alpha: u32,
 ) {
+    apply_merge_at_layers_rgba(
+        lower,
+        upper.width,
+        upper.height,
+        &upper.rgba,
+        merge2,
+        dx,
+        dy,
+        src_layer_alpha,
+        dst_layer_alpha,
+    );
+}
+
+/// Zero-copy slice variant of [`apply_merge_at_layers`].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_merge_at_layers_rgba(
+    lower: &mut Texture,
+    upper_width: u32,
+    upper_height: u32,
+    upper_rgba: &[u8],
+    merge2: bool,
+    dx: i64,
+    dy: i64,
+    src_layer_alpha: u32,
+    dst_layer_alpha: u32,
+) {
     let src_la = src_layer_alpha.min(256);
     let dst_la = if merge2 { dst_layer_alpha.min(256) } else { 256 };
-    let (uw, uh) = (upper.width as i64, upper.height as i64);
+    let (uw, uh) = (upper_width as i64, upper_height as i64);
     if uw == 0 || uh == 0 || lower.width == 0 || lower.height == 0 {
         return;
     }
@@ -829,7 +933,7 @@ pub fn apply_merge_at_layers(
         return;
     }
     let lstride = lower.width as usize * 4;
-    let ustride = upper.width as usize * 4;
+    let ustride = upper_width as usize * 4;
     let ux0 = (x_start - dx) as usize;
     let uy0 = (y_start - dy) as usize;
     // 逐行切片 + `chunks_exact_mut(4)` 配对:去掉逐像素的下标/边界检查。
@@ -844,7 +948,7 @@ pub fn apply_merge_at_layers(
     let tb = merge_tables();
     for y in 0..h {
         let uy = uy0 + y;
-        let urow = &upper.rgba[uy * ustride + ux0 * 4..uy * ustride + (ux0 + w) * 4];
+        let urow = &upper_rgba[uy * ustride + ux0 * 4..uy * ustride + (ux0 + w) * 4];
         // 整行透明且恒等 ⇒ 连目标行都不用读/写(精灵部件在 2048² 缓冲里
         // 通常只占中间一块,旧实现逐行扫满整个宽度)。
         let (x0, x1) = if skip_transparent_upper {
@@ -874,8 +978,8 @@ pub fn apply_merge_at_layers(
             // (a≈128)处把脏色按 50% 拉进可见区 —— 就是眨眼时的眼罩伪影。
             let la_px = u32::from(lp[3]);
             let ua_px = u32::from(up[3]);
-            if ua_px == 0 && !merge2 {
-                // MERGE:a=0 ⇒ T=0、w=0、a'=la、U=0 ⇒ 四个通道恒等。
+            if ua_px == 0 && skip_transparent_upper {
+                // MERGE (always) and MERGE2 (when dst_la == 256): ua == 0 is exact identity.
                 continue;
             }
             if merge2 {
@@ -886,13 +990,11 @@ pub fn apply_merge_at_layers(
                 //   w  = (U.a − t) · srcA >> 8          ; srcA = **上层**的 [层+0x80]
                 //   a' = a1 + w
                 //   co = L.c + (((U.c − L.c) · srcA) >> 8) · U.a / (a'+1)
-                //
-                // 注意三处与 MERGE 不同:①下层的层 alpha 乘进**下层自己的**
-                // 像素 alpha(所以 MERGE2 才叫「双方都反映」);②RGB 用
-                // `(a'+1)` 做分母而不是查表;③除法是 `idiv`(**向零截断**,
-                // 不是向下取整)。因此两者在层 alpha≡256 时也**不是**逐位
-                // 相同,差 1 LSB 属正常,`DIV-GFX-063` 的用例按此放宽。
                 let a1 = (la_px * dst_la) >> 8;
+                if ua_px == 0 {
+                    lp[3] = a1.min(255) as u8;
+                    continue;
+                }
                 let t = ((ua_px + 1) * a1) >> 8;
                 let w = (((ua_px as i32) - (t as i32)) * (src_la as i32)) >> 8;
                 let a_out = (a1 as i32 + w).clamp(0, 255);
@@ -907,6 +1009,13 @@ pub fn apply_merge_at_layers(
                 }
                 lp[3] = a_out as u8;
             } else {
+                if ua_px == 255 && src_la == 256 {
+                    lp[0] = up[0];
+                    lp[1] = up[1];
+                    lp[2] = up[2];
+                    lp[3] = 255;
+                    continue;
+                }
                 // MERGE(`0x43b33c` → 内核 `0x402828`,逐字节手解):
                 //
                 //   T   = L.a · U.a / 255               ; 查表 0x62f4de

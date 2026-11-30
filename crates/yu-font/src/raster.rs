@@ -131,9 +131,9 @@ impl Rasterizer {
         }
 
         let trace = self.trace;
-        let t_total = std::time::Instant::now();
+        let t_total = yu_log::clock::Instant::now();
         let result = source.with_face_data(resolved.face, |bytes, index| {
-            let t0 = std::time::Instant::now();
+            let t0 = yu_log::clock::Instant::now();
             let font = swash::FontRef::from_index(bytes, index as usize).ok_or_else(|| {
                 Diag::fatal(code::font::BAD_FACE, Boundary::Data)
                     .with_detail("swash rejected the sfnt face")

@@ -1,0 +1,263 @@
+// Retrom additions: GPL-3.0-or-later. Range transport only; no downloader or resource cache.
+import init, {WebEngine} from "../../build/retrom/pkg/yu_host_retrom.js";
+import {SaveStore} from "./save-store.mjs";
+
+let wasm, engine, canvas, ctx, store, state, data;
+let stopped = false, paused = false, frames = 0, timer = 0;
+let activeDialogId = null;
+let lastPresentedSeq = -1;
+let nextFrameDeadline = 0;
+const FRAME_INTERVAL_MS = 1000 / 60;
+
+const post = value => globalThis.postMessage(value);
+globalThis.yurisNowMs = () => performance.now();
+
+globalThis.yurisReadAt = (id, offset, out) => {
+  for (let copied = 0; copied < out.length;) {
+    if (Atomics.load(state, 0) === -2) throw new Error("YURIS_READ_ABORTED");
+    const length = Math.min(out.length - copied, data.length);
+    Atomics.store(state, 0, 1);
+    post({type: "read", file: id, offset: offset + copied, length});
+    while (Atomics.load(state, 0) === 1) Atomics.wait(state, 0, 1);
+    if (Atomics.load(state, 0) !== 2 || Atomics.load(state, 1) !== length) {
+      throw new Error("YURIS_READ_FAILED");
+    }
+    out.set(data.subarray(0, length), copied);
+    copied += length;
+  }
+  return out.length;
+};
+
+globalThis.yurisPrefetchRanges = (fileIds, offsets, lengths) => {
+  if (!fileIds || fileIds.length === 0) return;
+  const ranges = [];
+  for (let i = 0; i < fileIds.length; i++) {
+    ranges.push({file: fileIds[i], offset: offsets[i], length: lengths[i]});
+  }
+  post({type: "prefetch", ranges});
+};
+
+globalThis.yurisSaveWrite = (path, bytes) => {
+  store.write(path, bytes);
+  post({type: "status", ...store.status(), frames});
+};
+
+globalThis.yurisSaveRemove = path => {
+  store.remove(path);
+  post({type: "status", ...store.status(), frames});
+};
+
+async function captureScreenshot() {
+  if (engine) {
+    const width = engine.screenshot_width();
+    const height = engine.screenshot_height();
+    const ptr = engine.screenshot_ptr();
+    const len = engine.screenshot_len();
+    if (ptr && len && width && height) {
+      // Copy the retained RGBA surface and transfer it to the main thread so PNG
+      // encoding runs off the game Worker thread without stalling frame stepping.
+      const pixels = new Uint8ClampedArray(wasm.memory.buffer, ptr, len).slice();
+      return {kind: "rgba", width, height, buffer: pixels.buffer};
+    }
+  }
+  return await canvas.convertToBlob({type: "image/png"});
+}
+
+function presentFrame() {
+  const seq = engine.frame_seq();
+  if (seq === lastPresentedSeq) return;
+  const width = engine.frame_width();
+  const height = engine.frame_height();
+  const ptr = engine.frame_ptr();
+  const len = engine.frame_len();
+  if (!ptr || !len || !width || !height) return;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+    post({type: "size", width, height});
+  }
+  const buffer = wasm.memory.buffer;
+  const isShared = typeof SharedArrayBuffer === "function" && buffer instanceof SharedArrayBuffer;
+  const pixels = isShared
+    ? new Uint8ClampedArray(buffer, ptr, len).slice()
+    : new Uint8ClampedArray(buffer, ptr, len);
+  ctx.putImageData(new ImageData(pixels, width, height), 0, 0);
+  lastPresentedSeq = seq;
+}
+
+function scheduleNextFrame() {
+  if (stopped || paused) return;
+  const now = performance.now();
+  if (nextFrameDeadline <= 0) {
+    nextFrameDeadline = now + FRAME_INTERVAL_MS;
+  } else {
+    nextFrameDeadline += FRAME_INTERVAL_MS;
+    if (nextFrameDeadline < now - FRAME_INTERVAL_MS) {
+      nextFrameDeadline = now;
+    }
+  }
+  const delay = Math.max(0, Math.round(nextFrameDeadline - now));
+  timer = setTimeout(() => stepFrame(performance.now()), delay);
+}
+
+function pollDialogs() {
+  const raw = engine.pending_dialogs_json();
+  if (!raw) {
+    activeDialogId = null;
+    return;
+  }
+  try {
+    const list = JSON.parse(raw);
+    if (Array.isArray(list) && list.length > 0) {
+      const first = list[0];
+      if (first && first.id !== activeDialogId) {
+        activeDialogId = first.id;
+        post({type: "dialog", dialog: first});
+      }
+    }
+  } catch {}
+}
+
+function stepFrame(now) {
+  if (stopped || paused) return;
+  try {
+    const code = engine.step(now);
+    presentFrame();
+    frames += 1;
+    pollDialogs();
+    post({type: "status", ...store.status(), frames});
+    if (code !== 0) {
+      stopped = true;
+      post({type: "exit"});
+      return;
+    }
+  } catch (error) {
+    fail(error);
+    return;
+  }
+  if (!stopped) {
+    scheduleNextFrame();
+  }
+}
+
+function fail(error) {
+  stopped = true;
+  clearTimeout(timer);
+  post({type: "failure", error: String(error?.stack || error)});
+}
+
+async function start(message) {
+  state = new Int32Array(message.shared, 0, 4);
+  data = new Uint8Array(message.shared, 16);
+  wasm = await init({module_or_path: message.wasmURL});
+  store = new SaveStore(message.identity, message.restore);
+  engine = new WebEngine(
+    message.files.map(file => [file.path, file.sizeBytes]),
+    [...store.files],
+    new Uint8Array(message.font),
+    message.patchKind || "auto",
+    message.sampleRate || 48000,
+  );
+  canvas = message.canvas;
+  canvas.width = engine.width();
+  canvas.height = engine.height();
+  ctx = canvas.getContext("2d", {alpha: false});
+  post({type: "size", width: canvas.width, height: canvas.height});
+
+  if (message.audioPort) {
+    message.audioPort.onmessage = event => {
+      if (stopped) return;
+      try {
+        const chunk = new Float32Array(event.data * 2);
+        engine.render_audio(chunk);
+        message.audioPort.postMessage(chunk, [chunk.buffer]);
+      } catch (error) {
+        fail(error);
+      }
+    };
+  }
+
+  const code = engine.step(performance.now());
+  presentFrame();
+  frames += 1;
+  pollDialogs();
+  post({type: "started", ...store.status(), frames});
+  if (code !== 0) {
+    stopped = true;
+    post({type: "exit"});
+  } else if (!stopped) {
+    nextFrameDeadline = performance.now();
+    scheduleNextFrame();
+  }
+}
+
+function applyInput(input) {
+  if (stopped || !engine) return;
+  if (input.kind === "cursor") engine.set_cursor(input.x, input.y);
+  else if (input.kind === "pointer") engine.set_pointer_button(input.button, input.pressed);
+  else if (input.kind === "wheel") engine.wheel(input.deltaY);
+  else if (input.kind === "key") engine.set_key(input.code, input.pressed);
+  else if (input.kind === "release") engine.release_all_inputs();
+}
+
+globalThis.onmessage = async event => {
+  const message = event.data;
+  try {
+    if (message.type === "start") {
+      await start(message);
+      return;
+    }
+    let value;
+    switch (message.type) {
+      case "input":
+        applyInput(message.input);
+        break;
+      case "pause":
+        paused = true;
+        clearTimeout(timer);
+        engine?.pause();
+        post({type: "status", ...store.status(Date.now(), true), frames});
+        break;
+      case "resume":
+        if (!stopped && paused) {
+          paused = false;
+          engine?.resume();
+          nextFrameDeadline = performance.now();
+          scheduleNextFrame();
+        }
+        break;
+      case "export":
+        value = store.export();
+        break;
+      case "acknowledge":
+        store.acknowledge(message.revision);
+        post({type: "status", ...store.status(), frames});
+        break;
+      case "screenshot":
+        value = await captureScreenshot();
+        break;
+      case "answer":
+        activeDialogId = null;
+        engine?.answer_dialog(BigInt(message.dialogId), message.button, message.text ?? null);
+        break;
+      case "close":
+        stopped = true;
+        clearTimeout(timer);
+        engine?.release_all_inputs();
+        engine?.free();
+        engine = null;
+        break;
+      default:
+        throw new Error("YURIS_COMMAND_INVALID");
+    }
+    if (message.id) {
+      const transfer = value && value.kind === "rgba" && value.buffer instanceof ArrayBuffer
+        ? [value.buffer]
+        : [];
+      globalThis.postMessage({type: "result", id: message.id, value}, transfer);
+    }
+  } catch (error) {
+    if (message.id) post({type: "result", id: message.id, error: String(error)});
+    else fail(error);
+  }
+};

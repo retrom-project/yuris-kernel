@@ -827,6 +827,26 @@ pub trait SaveHost {
             "宿主未实现 LOAD[ID] 图像块",
         ))
     }
+
+    /// 查询 save 根文件系统上指定路径是否存在（`FILEINFO[EXIST]` 散盘支）。
+    /// 返回 `Some(bool)` 时由宿主端口裁决（wasm 等无 `std::fs` 平台走 `SaveFs`）；
+    /// 返回 `None` 时由 VM 退回 `std::fs`。
+    fn file_exists(&self, _path: &std::path::Path) -> Option<bool> {
+        None
+    }
+
+    /// 查询 save 根文件系统上指定常规文件的字节长度（`FILEINFO[SIZE]` 散盘支）。
+    /// 返回 `Some(Some(len))` 表示常规文件字节数，`Some(None)` 表示不存在或非文件；
+    /// 返回 `None` 时由 VM 退回 `std::fs::metadata`。
+    fn file_size(&self, _path: &std::path::Path) -> Option<Option<u64>> {
+        None
+    }
+
+    /// 查询宿主文件系统上指定目录是否存在（`FILEINFO[FOLDER EXIST]` 散盘支）。
+    /// 返回 `Some(bool)` 时由宿主端口裁决；返回 `None` 时由 VM 退回 `std::fs`。
+    fn dir_exists(&self, _path: &std::path::Path) -> Option<bool> {
+        None
+    }
 }
 
 /// 图层图像(SAVE[ID] / LOAD[ID] 的传输形态;行优先 RGBA8)。

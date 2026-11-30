@@ -357,12 +357,11 @@ impl Vm {
         candidates.push(with_ext);
         let mut found = None;
         'probe: for path in candidates {
-            let Some(bytes) = self.open_asset(&path) else {
+            let Some(bytes) = self.open_asset_prefix(&path, yu_format::ymv::HEADER_BYTES) else {
                 continue;
             };
-            match yu_format::ymv::Ymv::parse(&bytes, &path) {
-                Ok(ymv) => {
-                    let info = ymv.info();
+            match yu_format::ymv::Ymv::parse_header(&bytes, &path) {
+                Ok(info) => {
                     found = Some(crate::event::MovieInfo {
                         frames: info.frames,
                         width: info.width,

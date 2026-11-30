@@ -4193,7 +4193,7 @@ impl GfxState {
         if !probe {
             return self.apply_cg_inner(args);
         }
-        let t0 = std::time::Instant::now();
+        let t0 = yu_log::clock::Instant::now();
         self.apply_cg_inner(args);
         let after = (self.copy_log.len(), self.image_log.len(), self.nodes.len());
         let us = t0.elapsed().as_micros();
@@ -4462,7 +4462,7 @@ impl GfxState {
             };
             let resets_size = empty_file || matches!(&texture, TextureRef::Asset(_));
             let probe = self.config.cg_timing;
-            let t0 = std::time::Instant::now();
+            let t0 = yu_log::clock::Instant::now();
             if let Some(node) = self.nodes.get_mut(&parsed.path) {
                 let layer = Arc::make_mut(&mut node.layer);
                 layer.texture = texture;
@@ -4693,11 +4693,15 @@ impl GfxState {
         let mut id: Option<&[u8]> = None;
         let mut idno: Option<i64> = None;
         for a in args {
-            let Some(name) = self.cgend_names.get(usize::from(a.slot)).cloned().flatten() else {
+            let Some(name) = self
+                .cgend_names
+                .get(usize::from(a.slot))
+                .and_then(Option::as_deref)
+            else {
                 self.arg_slot_missing("CGEND", a.slot);
                 continue;
             };
-            match &*name {
+            match name {
                 "ID" => match &a.value {
                     Value::Str(b) => id = Some(b.as_slice()),
                     _ => self.arg_type("CGEND", "ID", "字符串", &a.value),
@@ -4728,15 +4732,13 @@ impl GfxState {
             // 幂等删除:后置条件「该层不存在」已成立,与成功等价。
             // 脚本侧是无条件清理(`es.SP.DEL2.SET` 对每个精灵槽都发 CGEND),
             // 按 Recoverable 报会在演出期刷出上千条无意义 WARN;真正的故障
-            // 由后续对该层的 CGACT/CGINFO 暴露。
+            // 由后续对该层的 CGACT/CGINFO 暴露。使用固定文案以便 `push_diag`
+            // 命中 `same_as_last` 零分配快路径,避免单帧数千次空删撑爆 `diags`。
             self.push_diag(
                 "CGEND",
                 error::verbose(
                     error::code::LAYER_ALREADY_ABSENT,
-                    format!(
-                        "删除本就不存在的图层 `{}`(幂等空操作)",
-                        parsed.path.display()
-                    ),
+                    "删除本就不存在的图层(幂等空操作)",
                 ),
             );
             return;
@@ -5241,8 +5243,20 @@ impl GfxState {
                     dropped.push(op.clone());
                     return false;
                 }
-                // 只放宽有独立版本身份的跨层读，未冻结的基面仍沿用换图清理。
-                &op.source != dest || target == dest || snapshot.is_some()
+                // 只放宽有独立版本身份的跨层读(快照/不可变资产/影片帧)，未冻结的基面仍沿用换图清理。
+                let immutable_source = matches!(
+                    op.source_texture,
+                    Some(
+                        TextureRef::Snapshot(_)
+                            | TextureRef::Asset(_)
+                            | TextureRef::Movie { .. }
+                    )
+                );
+                let keep = &op.source != dest || target == dest || immutable_source;
+                if !keep {
+                    dropped.push(op.clone());
+                }
+                keep
             });
             for op in &dropped {
                 self.index_forget_image(op);
@@ -7514,11 +7528,32 @@ impl GfxState {
         // 只丢**上一帧及更早**的旧实例项:同一帧内 `_TMP_OF` 会被多个
         // 存档槽复用,前一槽的 AKARUSA 链仍是后一槽 MERGE2 的源,必须保留
         // (`thumbnail_merge_chain_survives_cg_end_and_reused_tmp_layers`)。
+        // 跨层写入其它活层(例如 `sp.tmpB -> SPLBUF802` MERGE)若已在命令时刻
+        // 记录了不可变源纹理(Asset/Snapshot/Movie),重建同名临时层也不得撤销
+        // 目标层已经完成的合成结果(否则眨眼差分缓冲会被只剩 RECTPAINT3 清空头部)。
         let frame_start = self.frame_start_seq;
+        let before = self.image_log.len();
         self.image_log.retain(|i| {
-            let touches = i.target.as_ref().is_none_or(|t| t != path) && i.source != *path;
-            touches || i.seq >= frame_start
+            let op_target = i.target.as_ref().unwrap_or(&i.source);
+            if op_target == path {
+                return i.seq >= frame_start;
+            }
+            if i.source == *path {
+                return i.seq >= frame_start
+                    || matches!(
+                        i.source_texture,
+                        Some(
+                            TextureRef::Asset(_)
+                                | TextureRef::Snapshot(_)
+                                | TextureRef::Movie { .. }
+                        )
+                    );
+            }
+            true
         });
+        if self.image_log.len() != before {
+            self.rebuild_log_indices();
+        }
         self.ensure_parents(path);
         let layer = Layer {
             id: path.clone(),

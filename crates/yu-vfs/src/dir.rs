@@ -191,6 +191,41 @@ impl DataSource for DirSource {
         })
     }
 
+    fn open_prefix(&self, path: &LookupKey, max: usize) -> Result<Vec<u8>, Diag> {
+        self.open_range(path, 0, max)
+    }
+
+    fn open_range(&self, path: &LookupKey, offset: u64, len: usize) -> Result<Vec<u8>, Diag> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(real) = self.files.get(path) else {
+            return Err(missing(path, self.source_name()));
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let mut f = fs::File::open(real).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                missing(path, self.source_name())
+            } else {
+                io_error(real, e)
+            }
+        })?;
+        let size = f.metadata().map_err(|e| io_error(real, e))?.len();
+        if offset >= size {
+            return Ok(Vec::new());
+        }
+        let want = (size - offset).min(len as u64) as usize;
+        f.seek(SeekFrom::Start(offset)).map_err(|e| io_error(real, e))?;
+        let mut out = vec![0u8; want];
+        f.read_exact(&mut out).map_err(|e| io_error(real, e))?;
+        Ok(out)
+    }
+
+    fn file_len(&self, path: &LookupKey) -> Option<u64> {
+        let real = self.files.get(path)?;
+        fs::metadata(real).ok().map(|m| m.len())
+    }
+
     fn exists(&self, path: &LookupKey) -> bool {
         self.files.contains_key(path)
     }

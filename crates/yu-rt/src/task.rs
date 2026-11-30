@@ -261,6 +261,18 @@ pub trait TaskExecutor {
     fn end_logical_frame(&mut self, _frame: u64) {}
     /// 泵一条命令。`task.pc` 由执行器在返回前同步。
     fn step_command(&mut self, task: &mut TaskNode) -> Result<StepOutcome, String>;
+    /// Batch-pump consecutive `Continue` commands without side effects for a single task.
+    /// Returns `(completed_continue_count, final_outcome)` where `None` means `cap` was reached.
+    fn pump_task(
+        &mut self,
+        task: &mut TaskNode,
+        cap: Option<usize>,
+    ) -> (usize, Option<Result<StepOutcome, String>>) {
+        if cap == Some(0) {
+            return (0, None);
+        }
+        (0, Some(self.step_command(task)))
+    }
     /// 同步本步可见的任务链投影(`TASKINFO` 的数据源)。
     /// 调用方把**拥有权**交给执行器(直接接管,不再复制一遍)。
     fn sync_task_view(&mut self, _view: Vec<TaskView>) {}
@@ -658,7 +670,12 @@ fn pump_node(
                 index
             }
         };
-        let out = exec.step_command(&mut nodes[cur]);
+        let remaining = cap.map(|c| c.saturating_sub(pumped));
+        let (done, out) = exec.pump_task(&mut nodes[cur], remaining);
+        pumped += done;
+        let Some(out) = out else {
+            break;
+        };
         let mut chain_changed = false;
         for effect in exec.drain_effects() {
             match effect {

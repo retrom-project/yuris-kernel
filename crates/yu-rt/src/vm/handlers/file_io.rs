@@ -457,9 +457,17 @@ impl Vm {
             };
             let len = self
                 .resolve_file_path(&bytes)
-                .and_then(|path| std::fs::metadata(&path).ok())
-                .filter(|m| m.is_file())
-                .map(|m| m.len())
+                .and_then(|path| {
+                    if let Some(host) = self.save_host.as_deref() {
+                        if let Some(size) = host.file_size(&path) {
+                            return size;
+                        }
+                    }
+                    std::fs::metadata(&path)
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                })
                 .unwrap_or(0);
             if let Some(target) = target {
                 self.write_target(st, &target, &Value::Int(len as i64))?;
@@ -647,7 +655,14 @@ impl Vm {
     /// `$_SAVE_PATH` 为前缀时,剥出相对名做越界检查后查文件系统。
     /// 注入值 = save 根的 CP932 投影(正斜杠、尾 `/`,`yu-engine::host_paths`)。
     pub(super) fn save_root_fs_exists(&self, path: &[u8]) -> bool {
-        self.save_root_path(path).is_some_and(|p| p.exists())
+        self.save_root_path(path).is_some_and(|p| {
+            if let Some(host) = self.save_host.as_deref() {
+                if let Some(exists) = host.file_exists(&p) {
+                    return exists;
+                }
+            }
+            p.exists()
+        })
     }
 
     /// 把 `FILE=` 的脚本路径解析成宿主文件系统路径(`SIZE`/`RELATION` 用)。
@@ -676,25 +691,32 @@ impl Vm {
             return false;
         }
         let candidate = std::path::Path::new(&text);
-        if candidate.is_absolute() {
-            return candidate.is_dir();
-        }
-        // 相对路径 = 相对工程根(CWD)。`$_SYSTEM_PATH` 是 CP932 投影,
-        // 真实根由宿主注入;未注入时才退回「投影按脚本编码解码」
-        // (同一处 `from_utf8_lossy` 坑,见 `save_root_path`)。
-        let root = match self.system_root.as_deref() {
-            Some(root) => root.to_path_buf(),
-            None => {
-                let Some(prefix) = self.paths.system_path.as_deref() else {
-                    return false;
-                };
-                let Ok(decoded) = self.script_codec.decode(prefix, prefix) else {
-                    return false;
-                };
-                std::path::PathBuf::from(decoded)
-            }
+        let full = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            // 相对路径 = 相对工程根(CWD)。`$_SYSTEM_PATH` 是 CP932 投影,
+            // 真实根由宿主注入;未注入时才退回「投影按脚本编码解码」
+            // (同一处 `from_utf8_lossy` 坑,见 `save_root_path`)。
+            let root = match self.system_root.as_deref() {
+                Some(root) => root.to_path_buf(),
+                None => {
+                    let Some(prefix) = self.paths.system_path.as_deref() else {
+                        return false;
+                    };
+                    let Ok(decoded) = self.script_codec.decode(prefix, prefix) else {
+                        return false;
+                    };
+                    std::path::PathBuf::from(decoded)
+                }
+            };
+            root.join(text.trim_start_matches('/'))
         };
-        root.join(text.trim_start_matches('/')).is_dir()
+        if let Some(host) = self.save_host.as_deref() {
+            if let Some(exists) = host.dir_exists(&full) {
+                return exists;
+            }
+        }
+        full.is_dir()
     }
 
     /// 文件关联 exe 全名(`FILEINFO[RELATION]`;REA `0x442a48`
@@ -720,7 +742,7 @@ impl Vm {
         Some(crate::event::VarSnapshot {
             ty: slot.ty,
             dims: slot.dims.iter().map(|&d| d as u32).collect(),
-            data: slot.data.clone(),
+            data: slot.to_values(),
         })
     }
 
