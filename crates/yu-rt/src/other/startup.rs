@@ -64,6 +64,7 @@ pub(crate) fn apply_script_statics(vm: &mut Vm, script_id: u32) -> Result<(), Di
                 payload: payload.to_vec(),
                 instrs: None,
                 const_value: None,
+                const_label: None,
                 lvalue_plan: None,
                 simple: None,
                 eval_fails: false,

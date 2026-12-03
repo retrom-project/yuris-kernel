@@ -49,7 +49,7 @@ fn main() {
                     .ok()
                     .and_then(|instrs| expr::simple_expr(&instrs))
                     .and_then(|e| match e {
-                        expr::SimpleExpr::Const(v) => Some(v),
+                        expr::SimpleExpr::Atom(expr::SimpleAtom::Const(v)) => Some(v),
                         _ => None,
                     });
                 match value {

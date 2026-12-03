@@ -425,6 +425,87 @@ impl SaveState {
         }
     }
 
+    /// Incrementally update `self.slots` for a single newly flushed `.sd` file without
+    /// re-listing, re-reading, and re-parsing every save file in `self.root`.
+    /// Falls back to [`Self::refresh_slots`] when container metadata has not yet been learned
+    /// or when the target is outside the direct `.sd` children of `self.root`.
+    fn refresh_flushed_slot(&mut self, path: &Path, bytes: &[u8]) {
+        if self.learned_version.is_none()
+            || self.learned_layout.is_none()
+            || path.parent() != Some(self.root.as_path())
+        {
+            self.refresh_slots();
+            return;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            self.refresh_slots();
+            return;
+        };
+        if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.refresh_slots();
+            return;
+        }
+        if !name.ends_with(".sd") {
+            return;
+        }
+        match yu_format::yssd::YssdSave::parse(bytes, name.as_bytes()) {
+            Ok(save) => {
+                if self.block_codec.is_none() {
+                    self.block_codec = save
+                        .entries
+                        .iter()
+                        .find_map(yu_format::yssd::BlockCodec::detect);
+                }
+                let mut dnos = BTreeMap::new();
+                let mut saw_btype0 = false;
+                let mut nonzero_var = false;
+                for entry in &save.entries {
+                    let var = if entry.btype == 0 { entry.var_id } else { 0 };
+                    dnos.insert(entry.dno, var);
+                    if entry.btype == 0 {
+                        saw_btype0 = true;
+                        nonzero_var |= entry.var_id != 0;
+                    }
+                    if entry.btype == 1 && self.learned_image_layout.is_none() {
+                        if let Ok(raw) = entry.decompress(name.as_bytes()) {
+                            if let Some(layout) = crate::image_block::detect_layout(&raw) {
+                                self.learned_image_layout = Some(layout);
+                                let detail = format!(
+                                    "图像块布局从 {name} 学到 A={} w/h@+{:#x}",
+                                    layout.descriptor_len, layout.wh_offset
+                                );
+                                self.push_diag(error::info(code::CONTAINER, detail));
+                            }
+                        }
+                    }
+                }
+                if saw_btype0 && self.learned_btype0_var_id.is_none() {
+                    self.learned_btype0_var_id = Some(if nonzero_var {
+                        crate::profile::Btype0VarId::Actual
+                    } else {
+                        crate::profile::Btype0VarId::Zero
+                    });
+                }
+                self.slots.insert(
+                    name.to_string(),
+                    SlotFile {
+                        name: name.to_string(),
+                        size: bytes.len() as u64,
+                        blocks: save.entries.len() as u32,
+                        dnos,
+                    },
+                );
+            }
+            Err(diag) => {
+                self.slots.remove(name);
+                self.push_diag(error::recoverable(
+                    code::CONTAINER,
+                    format!("槽文件解析失败: {name}: {diag}"),
+                ));
+            }
+        }
+    }
+
     /// 消费一条域事件(`Vm::emit` 在**命令时刻**同步喂入;
     /// 只关心 `Domain::Save | Domain::File`)。参数名经工程 `yscm` 取。
     pub fn apply_event(&mut self, ev: &VmEvent, yscm: &YscmTable) {
@@ -771,7 +852,7 @@ impl SaveState {
         self.reservations.clear();
         self.staged_dnos.clear();
         self.staged_blocks.clear();
-        self.refresh_slots();
+        self.refresh_flushed_slot(&path, &bytes);
         for diag in image_layout_diags {
             self.push_diag(diag);
         }
@@ -3445,4 +3526,118 @@ fn mem_save_roundtrips_container_without_disk() {
     state.save_end();
     assert_eq!(state.reservations_len(), 0);
     assert_eq!(state.mem_slots_len(), 1);
+}
+
+#[test]
+fn refresh_flushed_slot_updates_incrementally_and_falls_back_on_uppercase_case_folding() {
+    use crate::fs::{FsEntry, SaveFs, SaveFsHandle};
+    use std::sync::{Arc, Mutex};
+    use yu_rt::value::{ElemType, Value, VarRef, VarSpace};
+    use yu_rt::event::VarSnapshot;
+
+    struct CaseFoldFs {
+        files: Mutex<BTreeMap<String, Vec<u8>>>,
+        list_calls: Arc<Mutex<usize>>,
+    }
+    impl CaseFoldFs {
+        fn norm(path: &Path) -> String {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+        }
+    }
+    impl SaveFs for CaseFoldFs {
+        fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(&Self::norm(path))
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        }
+        fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(Self::norm(path), bytes.to_vec());
+            Ok(())
+        }
+        fn copy(&self, from: &Path, to: &Path) -> std::io::Result<u64> {
+            let bytes = self.read(from)?;
+            let len = bytes.len() as u64;
+            self.write(to, &bytes)?;
+            Ok(len)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.files.lock().unwrap().remove(&Self::norm(path));
+            Ok(())
+        }
+        fn remove_dir(&self, _path: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn exists(&self, path: &Path) -> bool {
+            self.files.lock().unwrap().contains_key(&Self::norm(path))
+        }
+        fn is_dir(&self, _path: &Path) -> bool {
+            true
+        }
+        fn list(&self, _dir: &Path) -> std::io::Result<Vec<FsEntry>> {
+            *self.list_calls.lock().unwrap() += 1;
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(name, bytes)| FsEntry {
+                    name: name.clone(),
+                    is_dir: false,
+                    size: bytes.len() as u64,
+                })
+                .collect())
+        }
+        fn create_dir_all(&self, _path: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+            Some(path.to_path_buf())
+        }
+    }
+
+    let snap = |v: i64| VarSnapshot {
+        ty: ElemType::Int,
+        dims: Vec::new(),
+        data: vec![Value::Int(v)],
+    };
+    let list_calls = Arc::new(Mutex::new(0usize));
+    let fs = CaseFoldFs {
+        files: Mutex::new(BTreeMap::new()),
+        list_calls: Arc::clone(&list_calls),
+    };
+    let mut state = SaveState::with_fs(Path::new("/save"), true, SaveFsHandle::new(fs));
+    state.set_container_version(0x1E0);
+
+    // First flush learns version/layout via full refresh_slots().
+    state
+        .reserve(1, VarRef::new(VarSpace::At, 1), &snap(10))
+        .unwrap();
+    state.flush("gsd.sd").unwrap();
+    let lists_after_first = *list_calls.lock().unwrap();
+
+    // Lowercase incremental flush must NOT re-list the directory.
+    state
+        .reserve(2, VarRef::new(VarSpace::At, 2), &snap(20))
+        .unwrap();
+    state.flush("save0001.sd").unwrap();
+    assert_eq!(*list_calls.lock().unwrap(), lists_after_first);
+    assert_eq!(state.slots().count(), 2);
+
+    // Overwriting with mixed/uppercase name on a case-folding SaveFs must fall back to
+    // refresh_slots() so `self.slots` does not accumulate duplicate case-variant entries.
+    state
+        .reserve(2, VarRef::new(VarSpace::At, 2), &snap(99))
+        .unwrap();
+    state.flush("SAVE0001.SD").unwrap();
+    assert_eq!(*list_calls.lock().unwrap(), lists_after_first + 1);
+    assert_eq!(state.slots().count(), 2);
 }

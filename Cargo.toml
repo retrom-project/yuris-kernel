@@ -16,6 +16,7 @@ members = [
     "crates/yu-platform/host-desktop",
     "crates/yu-platform/host-disk",
     "crates/yu-platform/host-wasm",
+    "crates/yu-platform/host-retrom",
     "crates/yu-platform/host-android",
     "crates/yu-platform/host-ios",
     "crates/yu-platform/movie-plmpeg",

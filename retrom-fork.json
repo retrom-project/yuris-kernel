@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "forkRepository": "https://github.com/retrom-project/yuris-kernel",
+  "defaultBranch": "retrom/v0.5.9",
+  "upstreamMirrorBranch": "master",
+  "upstreams": [
+    {
+      "role": "engine",
+      "repository": "https://github.com/NotFaceGUI/yuris-kernel",
+      "refType": "TAG",
+      "ref": "v0.5.9",
+      "commit": "da50d4837839de0980cebd4ec13c6c35f5756b21"
+    }
+  ],
+  "releaseTagPattern": "^retrom-core-v0\\.5\\.9-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "adapterAbi": "yuris-host-v1",
+  "releaseAssets": [
+    "yuris.mjs",
+    "yuris-worker.mjs",
+    "yuris_bg.wasm",
+    "audio-worklet.mjs",
+    "font.ttf",
+    "LICENSE",
+    "FONT-OFL.txt",
+    "THIRD-PARTY-NOTICES.md",
+    "yuris-source.tar.gz",
+    "rpg-runtime-release.json"
+  ]
+}

@@ -237,6 +237,7 @@ pub fn from_args(tokens: Vec<String>) -> CliResult<()> {
         // GPU 上下文由宿主自建(桌面不注入,走引擎内默认创建)。
         gpu_context: None,
         save_root,
+        save_fs: None,
         // 桌面宿主:启动时预枚举系统字体,避免第一次打开テキスト页签
         // 付 ~130ms 的 fontdb 枚举(实测)。
         warm_text: true,

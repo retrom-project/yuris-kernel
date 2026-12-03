@@ -49,7 +49,7 @@ fn main() {
                     space,
                     id,
                     slot.dims,
-                    &slot.data[..slot.data.len().min(4)]
+                    &slot.to_values()[..slot.len().min(4)]
                 );
             }
         }

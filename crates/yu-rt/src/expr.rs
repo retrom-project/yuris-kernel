@@ -126,67 +126,191 @@ pub enum IndexExpr {
     Var(VarRef),
     /// `var <op> const`,op ∈ + - * & | ^(与 `binary()` 同族)。
     VarOpConst { var: VarRef, op: u8, value: i64 },
+    /// `lhs <op> rhs`,op ∈ + - * & | ^.
+    VarOpVar { lhs: VarRef, op: u8, rhs: VarRef },
+}
+
+/// Precompiled operand atom for [`SimpleExpr`]: integer constant, scalar var, or 1D/2D array read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SimpleAtom {
+    Const(i64),
+    Var(VarRef),
+    Array1 {
+        var: VarRef,
+        idx: IndexExpr,
+    },
+    Array2 {
+        var: VarRef,
+        idx0: IndexExpr,
+        idx1: IndexExpr,
+    },
+}
+
+/// Precompiled condition / sub-expression: single atom or binary op on two atoms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SimpleCond {
+    Atom(SimpleAtom),
+    BinOp {
+        lhs: SimpleAtom,
+        op: u8,
+        rhs: SimpleAtom,
+    },
 }
 
 /// 预编译的简单值表达式(IF 条件 / LET 右值等热路径)。
 ///
-/// 只覆盖 `常量`、`变量` 与一次整数二元运算的形态;数组取值、字符串、
-/// 浮点常量等仍走通用栈机。求值顺序与 `binary()` 完全一致。
+/// 覆盖常量、标量变量、1D/2D 数组读取、二元运算及 `&&`/`||` 组合;
+/// 字符串、浮点常量、嵌套数组等仍走通用栈机。求值顺序与通用栈机完全一致。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SimpleExpr {
-    Const(i64),
-    Var(VarRef),
-    VarOpConst { var: VarRef, op: u8, value: i64 },
-    ConstOpVar { value: i64, op: u8, var: VarRef },
-    VarOpVar { lhs: VarRef, op: u8, rhs: VarRef },
+    Atom(SimpleAtom),
+    BinOp {
+        lhs: SimpleAtom,
+        op: u8,
+        rhs: SimpleAtom,
+    },
+    /// Left-associative 3-term expression: `(a op1 b) op2 c` (e.g. `(@a + @b) == @c`, `@a * 10 + @b`).
+    BinOp3 {
+        a: SimpleAtom,
+        op1: u8,
+        b: SimpleAtom,
+        op2: u8,
+        c: SimpleAtom,
+    },
+    Logic {
+        lhs: SimpleCond,
+        op: u8,
+        rhs: SimpleCond,
+    },
+}
+
+/// Parse one [`SimpleAtom`] starting at `instrs[0]`, returning `(atom, consumed)`.
+fn parse_simple_atom(instrs: &[RawInstr]) -> Option<(SimpleAtom, usize)> {
+    let first = instrs.first()?;
+    if let Some(value) = int_const(first) {
+        if instrs.get(1).is_some_and(|ins| ins.op == 0x52) {
+            return Some((SimpleAtom::Const(value.wrapping_neg()), 2));
+        }
+        return Some((SimpleAtom::Const(value), 1));
+    }
+    if first.op == 0x48 {
+        return Some((SimpleAtom::Var(var_of(first)?), 1));
+    }
+    if matches!(first.op, 0x56 | 0x76) {
+        let var = var_of(first)?;
+        // Find matching 0x29 (array load) before any other ref/aload.
+        let mut stack: smallvec::SmallVec<[IndexExpr; 4]> = smallvec::SmallVec::new();
+        for (offset, ins) in instrs[1..].iter().enumerate() {
+            match ins.op {
+                0x29 => {
+                    let consumed = offset + 2;
+                    return match stack.as_slice() {
+                        [idx] => Some((SimpleAtom::Array1 { var, idx: *idx }, consumed)),
+                        [idx0, idx1] => Some((
+                            SimpleAtom::Array2 {
+                                var,
+                                idx0: *idx0,
+                                idx1: *idx1,
+                            },
+                            consumed,
+                        )),
+                        _ => None,
+                    };
+                }
+                0x2c => {}
+                0x42 | 0x57 | 0x49 | 0x4c => stack.push(IndexExpr::Const(int_const(ins)?)),
+                0x52 => {
+                    let Some(IndexExpr::Const(v)) = stack.pop() else {
+                        return None;
+                    };
+                    stack.push(IndexExpr::Const(v.wrapping_neg()));
+                }
+                0x48 => stack.push(IndexExpr::Var(var_of(ins)?)),
+                0x21 | 0x25 | 0x26 | 0x2a | 0x2b | 0x2d | 0x2f | 0x3c | 0x3d | 0x3e | 0x41
+                | 0x4f | 0x53 | 0x5a | 0x5e | 0x7c => {
+                    let rhs = stack.pop()?;
+                    let lhs = stack.pop()?;
+                    stack.push(fold_index_binop(ins.op, lhs, rhs)?);
+                }
+                _ => return None,
+            }
+        }
+    }
+    None
+}
+
+/// Parse a [`SimpleCond`] (`atom` or `atom atom binop`), returning `(cond, consumed)`.
+fn parse_simple_cond(instrs: &[RawInstr]) -> Option<(SimpleCond, usize)> {
+    let (lhs, n1) = parse_simple_atom(instrs)?;
+    let rest = &instrs[n1..];
+    if rest.is_empty() {
+        return Some((SimpleCond::Atom(lhs), n1));
+    }
+    if let Some((rhs, n2)) = parse_simple_atom(rest) {
+        if let Some(op_ins) = rest.get(n2) {
+            if is_simple_binop(op_ins.op) {
+                let cond = match (lhs, rhs) {
+                    (SimpleAtom::Const(a), SimpleAtom::Const(b)) => {
+                        match fold_int_pair(op_ins.op, a, b) {
+                            Some(v) => SimpleCond::Atom(SimpleAtom::Const(v)),
+                            None => SimpleCond::BinOp {
+                                lhs,
+                                op: op_ins.op,
+                                rhs,
+                            },
+                        }
+                    }
+                    _ => SimpleCond::BinOp {
+                        lhs,
+                        op: op_ins.op,
+                        rhs,
+                    },
+                };
+                return Some((cond, n1 + n2 + 1));
+            }
+        }
+    }
+    Some((SimpleCond::Atom(lhs), n1))
 }
 
 /// 尝试把已解码窗口识别为 [`SimpleExpr`]。
 #[must_use]
 pub fn simple_expr(instrs: &[RawInstr]) -> Option<SimpleExpr> {
-    match instrs {
-        [one] => match int_const(one) {
-            Some(value) => Some(SimpleExpr::Const(value)),
-            None if one.op == 0x48 => Some(SimpleExpr::Var(var_of(one)?)),
-            None => None,
-        },
-        [first, second, op] if is_simple_binop(op.op) => {
-            let lhs = match int_const(first) {
-                Some(value) => SimpleExpr::Const(value),
-                None if first.op == 0x48 => SimpleExpr::Var(var_of(first)?),
-                None => return None,
-            };
-            let rhs = match int_const(second) {
-                Some(value) => SimpleExpr::Const(value),
-                None if second.op == 0x48 => SimpleExpr::Var(var_of(second)?),
-                None => return None,
-            };
-            fold_simple(op.op, lhs, rhs)
-        }
-        _ => None,
+    if instrs.is_empty() {
+        return None;
     }
-}
-
-fn fold_simple(op: u8, lhs: SimpleExpr, rhs: SimpleExpr) -> Option<SimpleExpr> {
-    match (lhs, rhs) {
-        (SimpleExpr::Const(a), SimpleExpr::Const(b)) => Some(SimpleExpr::Const(fold_int_pair(
-            op, a, b,
-        )?)),
-        (SimpleExpr::Var(var), SimpleExpr::Const(value)) => {
-            Some(SimpleExpr::VarOpConst { var, op, value })
-        }
-        (SimpleExpr::Const(value), SimpleExpr::Var(var)) => {
-            if is_commutative(op) {
-                Some(SimpleExpr::VarOpConst { var, op, value })
-            } else {
-                Some(SimpleExpr::ConstOpVar { value, op, var })
+    let (lhs, n1) = parse_simple_cond(instrs)?;
+    if n1 == instrs.len() {
+        return Some(match lhs {
+            SimpleCond::Atom(a) => SimpleExpr::Atom(a),
+            SimpleCond::BinOp { lhs, op, rhs } => SimpleExpr::BinOp { lhs, op, rhs },
+        });
+    }
+    let rest = &instrs[n1..];
+    // Left-associative 3-term form: `(a op1 b) c op2`
+    if let SimpleCond::BinOp {
+        lhs: a,
+        op: op1,
+        rhs: b,
+    } = lhs
+    {
+        if let Some((c, n2)) = parse_simple_atom(rest) {
+            if n1 + n2 + 1 == instrs.len() {
+                let op2 = instrs[n1 + n2].op;
+                if is_simple_binop(op2) {
+                    return Some(SimpleExpr::BinOp3 { a, op1, b, op2, c });
+                }
             }
         }
-        (SimpleExpr::Var(lhs), SimpleExpr::Var(rhs)) => {
-            Some(SimpleExpr::VarOpVar { lhs, op, rhs })
-        }
-        _ => None,
     }
+    let (rhs, n2) = parse_simple_cond(rest)?;
+    if n1 + n2 + 1 == instrs.len() {
+        let op = instrs[n1 + n2].op;
+        if matches!(op, 0x26 | 0x7c) {
+            return Some(SimpleExpr::Logic { lhs, op, rhs });
+        }
+    }
+    None
 }
 
 fn is_simple_binop(op: u8) -> bool {
@@ -195,10 +319,6 @@ fn is_simple_binop(op: u8) -> bool {
         0x21 | 0x25 | 0x26 | 0x2a | 0x2b | 0x2d | 0x2f | 0x3c | 0x3d | 0x3e | 0x41 | 0x4f
             | 0x53 | 0x5a | 0x5e | 0x7c
     )
-}
-
-fn is_commutative(op: u8) -> bool {
-    matches!(op, 0x2b | 0x2a | 0x26 | 0x41 | 0x4f | 0x5e | 0x21 | 0x3d | 0x7c)
 }
 
 fn fold_int_pair(op: u8, a: i64, b: i64) -> Option<i64> {
@@ -290,6 +410,12 @@ pub fn lvalue_plan(instrs: &[RawInstr]) -> Option<LValuePlan> {
             0x4c if ins.payload.len() == 8 => {
                 stack.push(IndexExpr::Const(read_i64(&ins.payload).ok()?));
             }
+            0x52 => {
+                let Some(IndexExpr::Const(v)) = stack.pop() else {
+                    return None;
+                };
+                stack.push(IndexExpr::Const(v.wrapping_neg()));
+            }
             0x48 => stack.push(IndexExpr::Var(var_of(ins)?)),
             // 0x56/0x76 是“引用”指令:通用左值路径只把**第一条**当左值基址,
             // 后续 Ref 落到下标表会报「下标表混入变量引用」。这里直接回退,
@@ -335,6 +461,9 @@ fn fold_index_binop(op: u8, lhs: IndexExpr, rhs: IndexExpr) -> Option<IndexExpr>
         (IndexExpr::Const(value), IndexExpr::Var(var)) if matches!(op, 0x2b | 0x2a | 0x41 | 0x4f | 0x5e) => {
             Some(IndexExpr::VarOpConst { var, op, value })
         }
+        (IndexExpr::Var(lhs), IndexExpr::Var(rhs)) if matches!(op, 0x2b | 0x2d | 0x2a | 0x41 | 0x4f | 0x5e) => {
+            Some(IndexExpr::VarOpVar { lhs, op, rhs })
+        }
         _ => None,
     }
 }
@@ -351,11 +480,21 @@ pub trait VarAccess {
     fn read_scalar_int(&mut self, var: VarRef) -> Result<Option<i64>, yu_log::Diag> {
         Ok(self.read(var, &[])?.as_int())
     }
+
+    /// Fast indexed integer read (1D/2D arrays); avoids cloning `Value` on `ElemType::Int` slots.
+    /// Returns `Ok(None)` when the slot is non-Int or special, so callers fall back to [`Self::read`].
+    fn read_int_indices(
+        &mut self,
+        var: VarRef,
+        indices: &[i64],
+    ) -> Result<Option<i64>, yu_log::Diag> {
+        Ok(self.read(var, indices)?.as_int())
+    }
 }
 
-/// 表达式求值器。
-pub struct Evaluator<'a> {
-    access: &'a mut dyn VarAccess,
+/// 表达式求值器(泛型化 `A` 消除热路径 `dyn VarAccess` 间接调用;默认 `dyn VarAccess` 保持外部兼容)。
+pub struct Evaluator<'a, A: VarAccess + ?Sized = dyn VarAccess> {
+    access: &'a mut A,
     codec: yu_format::Codec,
     /// 官方「整数路径」(`0x7b99c4` 为奇数)语义。
     ///
@@ -373,8 +512,8 @@ pub struct Evaluator<'a> {
     int_flavor: bool,
 }
 
-impl<'a> Evaluator<'a> {
-    pub fn new(access: &'a mut dyn VarAccess) -> Self {
+impl<'a, A: VarAccess + ?Sized> Evaluator<'a, A> {
+    pub fn new(access: &'a mut A) -> Self {
         Self {
             access,
             codec: yu_format::Codec::Cp932,
@@ -383,7 +522,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// 按执行层全局 codec 扫描字符串字面量。
-    pub fn with_codec(access: &'a mut dyn VarAccess, codec: yu_format::Codec) -> Self {
+    pub fn with_codec(access: &'a mut A, codec: yu_format::Codec) -> Self {
         Self {
             access,
             codec,
@@ -583,38 +722,219 @@ impl<'a> Evaluator<'a> {
         Ok(LValue { var, indices })
     }
 
-    /// 预编译简单表达式的执行(IF/LET 热路径;语义与通用栈机一致)。
-    pub fn eval_simple(&mut self, expr: &SimpleExpr) -> Result<Value, yu_log::Diag> {
-        match *expr {
-            SimpleExpr::Const(value) => Ok(Value::Int(value)),
-            SimpleExpr::Var(var) => match self.access.read_scalar_int(var)? {
-                Some(value) => Ok(Value::Int(value)),
+    #[inline(always)]
+    pub fn eval_index_fast_int(&mut self, expr: IndexExpr) -> Result<Option<i64>, yu_log::Diag> {
+        match expr {
+            IndexExpr::Const(v) => Ok(Some(v)),
+            IndexExpr::Var(var) => self.access.read_scalar_int(var),
+            IndexExpr::VarOpConst { var, op, value } => {
+                let Some(lhs) = self.access.read_scalar_int(var)? else {
+                    return Ok(None);
+                };
+                Ok(fold_int_pair(op, lhs, value))
+            }
+            IndexExpr::VarOpVar { lhs, op, rhs } => {
+                let (Some(a), Some(b)) = (
+                    self.access.read_scalar_int(lhs)?,
+                    self.access.read_scalar_int(rhs)?,
+                ) else {
+                    return Ok(None);
+                };
+                Ok(fold_int_pair(op, a, b))
+            }
+        }
+    }
+
+    fn eval_index_as_value(&mut self, expr: IndexExpr) -> Result<Value, yu_log::Diag> {
+        match expr {
+            IndexExpr::Const(v) => Ok(Value::Int(v)),
+            IndexExpr::Var(var) => match self.access.read_scalar_int(var)? {
+                Some(v) => Ok(Value::Int(v)),
                 None => self.access.read(var, &[]),
             },
-            SimpleExpr::VarOpConst { var, op, value } => {
+            IndexExpr::VarOpConst { var, op, value } => {
                 let lhs = match self.access.read_scalar_int(var)? {
-                    Some(value) => Value::Int(value),
+                    Some(v) => Value::Int(v),
                     None => self.access.read(var, &[])?,
                 };
                 binary(op, &lhs, &Value::Int(value))
             }
-            SimpleExpr::ConstOpVar { value, op, var } => {
-                let rhs = match self.access.read_scalar_int(var)? {
-                    Some(value) => Value::Int(value),
-                    None => self.access.read(var, &[])?,
-                };
-                binary(op, &Value::Int(value), &rhs)
-            }
-            SimpleExpr::VarOpVar { lhs, op, rhs } => {
+            IndexExpr::VarOpVar { lhs, op, rhs } => {
                 let a = match self.access.read_scalar_int(lhs)? {
-                    Some(value) => Value::Int(value),
+                    Some(v) => Value::Int(v),
                     None => self.access.read(lhs, &[])?,
                 };
                 let b = match self.access.read_scalar_int(rhs)? {
-                    Some(value) => Value::Int(value),
+                    Some(v) => Value::Int(v),
                     None => self.access.read(rhs, &[])?,
                 };
                 binary(op, &a, &b)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn check_array_index(&self, value: Value) -> Result<i64, yu_log::Diag> {
+        match value {
+            Value::Int(v) => Ok(v),
+            Value::Float(v) if self.int_flavor => Ok(v as i64),
+            other => Err(diag::fatal(
+                code::rt::VAR_TYPE,
+                Boundary::Script,
+                format!("数组下标必须是整数,得到 {}", other.type_name()),
+            )),
+        }
+    }
+
+    /// Evaluate a [`SimpleAtom`]: returns `Ok(Ok(i64))` on fast integer hit, `Ok(Err(Value))` for non-Int.
+    #[inline]
+    fn eval_atom_fast(&mut self, atom: &SimpleAtom) -> Result<Result<i64, Value>, yu_log::Diag> {
+        match *atom {
+            SimpleAtom::Const(v) => Ok(Ok(v)),
+            SimpleAtom::Var(var) => match self.access.read_scalar_int(var)? {
+                Some(v) => Ok(Ok(v)),
+                None => Ok(Err(self.access.read(var, &[])?)),
+            },
+            SimpleAtom::Array1 { var, idx } => {
+                let i = match self.eval_index_fast_int(idx)? {
+                    Some(v) => v,
+                    None => {
+                        let v = self.eval_index_as_value(idx)?;
+                        self.check_array_index(v)?
+                    }
+                };
+                match self.access.read_int_indices(var, &[i])? {
+                    Some(v) => Ok(Ok(v)),
+                    None => Ok(Err(self.access.read(var, &[i])?)),
+                }
+            }
+            SimpleAtom::Array2 { var, idx0, idx1 } => {
+                let (i0, i1) = if let Some(v0) = self.eval_index_fast_int(idx0)? {
+                    if let Some(v1) = self.eval_index_fast_int(idx1)? {
+                        (v0, v1)
+                    } else {
+                        let val1 = self.eval_index_as_value(idx1)?;
+                        (v0, self.check_array_index(val1)?)
+                    }
+                } else {
+                    // Evaluate both before checking types to match stack-machine error priority.
+                    let val0 = self.eval_index_as_value(idx0)?;
+                    let val1 = self.eval_index_as_value(idx1)?;
+                    (
+                        self.check_array_index(val0)?,
+                        self.check_array_index(val1)?,
+                    )
+                };
+                match self.access.read_int_indices(var, &[i0, i1])? {
+                    Some(v) => Ok(Ok(v)),
+                    None => Ok(Err(self.access.read(var, &[i0, i1])?)),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn eval_binop_fast(
+        &mut self,
+        lhs: &SimpleAtom,
+        op: u8,
+        rhs: &SimpleAtom,
+    ) -> Result<Result<i64, Value>, yu_log::Diag> {
+        let a = self.eval_atom_fast(lhs)?;
+        let b = self.eval_atom_fast(rhs)?;
+        if let (Ok(ai), Ok(bi)) = (&a, &b) {
+            if let Some(res) = fold_int_pair(op, *ai, *bi) {
+                return Ok(Ok(res));
+            }
+        }
+        let av = match a {
+            Ok(i) => Value::Int(i),
+            Err(v) => v,
+        };
+        let bv = match b {
+            Ok(i) => Value::Int(i),
+            Err(v) => v,
+        };
+        let out = binary(op, &av, &bv)?;
+        Ok(match out {
+            Value::Int(i) => Ok(i),
+            other => Err(other),
+        })
+    }
+
+    #[inline]
+    fn eval_cond_fast(&mut self, cond: &SimpleCond) -> Result<Result<i64, Value>, yu_log::Diag> {
+        match cond {
+            SimpleCond::Atom(a) => self.eval_atom_fast(a),
+            SimpleCond::BinOp { lhs, op, rhs } => self.eval_binop_fast(lhs, *op, rhs),
+        }
+    }
+
+    /// 预编译简单表达式的执行(IF/LET 热路径;语义与通用栈机一致)。
+    #[inline]
+    pub fn eval_simple(&mut self, expr: &SimpleExpr) -> Result<Value, yu_log::Diag> {
+        match self.eval_simple_raw(expr)? {
+            Ok(i) => Ok(Value::Int(i)),
+            Err(v) => Ok(v),
+        }
+    }
+
+    /// Fast integer/value evaluation for [`SimpleExpr`] without boxing `Value::Int` or copying `SimpleExpr`.
+    #[inline]
+    pub fn eval_simple_raw(
+        &mut self,
+        expr: &SimpleExpr,
+    ) -> Result<Result<i64, Value>, yu_log::Diag> {
+        match expr {
+            SimpleExpr::Atom(a) => self.eval_atom_fast(a),
+            SimpleExpr::BinOp { lhs, op, rhs } => self.eval_binop_fast(lhs, *op, rhs),
+            SimpleExpr::BinOp3 { a, op1, b, op2, c } => {
+                let ab = self.eval_binop_fast(a, *op1, b)?;
+                let cv = self.eval_atom_fast(c)?;
+                if let (Ok(abi), Ok(ci)) = (&ab, &cv) {
+                    if let Some(res) = fold_int_pair(*op2, *abi, *ci) {
+                        return Ok(Ok(res));
+                    }
+                }
+                let lhs_v = match ab {
+                    Ok(i) => Value::Int(i),
+                    Err(v) => v,
+                };
+                let rhs_v = match cv {
+                    Ok(i) => Value::Int(i),
+                    Err(v) => v,
+                };
+                let out = binary(*op2, &lhs_v, &rhs_v)?;
+                Ok(match out {
+                    Value::Int(i) => Ok(i),
+                    other => Err(other),
+                })
+            }
+            SimpleExpr::Logic { lhs, op, rhs } => {
+                // Evaluate both sides unconditionally to match stack-machine evaluation order.
+                let a = self.eval_cond_fast(lhs)?;
+                let b = self.eval_cond_fast(rhs)?;
+                if let (Ok(ai), Ok(bi)) = (&a, &b) {
+                    let out = if *op == 0x26 {
+                        i64::from((*ai != 0) && (*bi != 0))
+                    } else {
+                        i64::from((*ai != 0) || (*bi != 0))
+                    };
+                    return Ok(Ok(out));
+                }
+                let av = match a {
+                    Ok(i) => Value::Int(i),
+                    Err(v) => v,
+                };
+                let bv = match b {
+                    Ok(i) => Value::Int(i),
+                    Err(v) => v,
+                };
+                let out = binary(*op, &av, &bv)?;
+                Ok(match out {
+                    Value::Int(i) => Ok(i),
+                    other => Err(other),
+                })
             }
         }
     }
@@ -623,35 +943,41 @@ impl<'a> Evaluator<'a> {
     ///
     /// 先求值全部下标再统一校验整数,与 `eval_lvalue_instrs_with` 的
     /// 「表达式错误优先、下标类型错误在后」顺序一致。
+    #[inline]
     pub fn eval_lvalue_plan(&mut self, plan: &LValuePlan) -> Result<LValue, yu_log::Diag> {
-        let mut values: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
-        for expr in &plan.indices {
-            values.push(match *expr {
-                IndexExpr::Const(v) => Value::Int(v),
-                IndexExpr::Var(var) => match self.access.read_scalar_int(var)? {
-                    Some(value) => Value::Int(value),
-                    None => self.access.read(var, &[])?,
-                },
-                IndexExpr::VarOpConst { var, op, value } => {
-                    let lhs = match self.access.read_scalar_int(var)? {
-                        Some(value) => Value::Int(value),
-                        None => self.access.read(var, &[])?,
-                    };
-                    binary(op, &lhs, &Value::Int(value))?
-                }
+        if plan.indices.is_empty() {
+            return Ok(LValue {
+                var: plan.var,
+                indices: smallvec::SmallVec::new(),
             });
         }
         let mut indices = smallvec::SmallVec::<[i64; 4]>::new();
-        for value in values {
-            match value {
-                Value::Int(v) => indices.push(v),
-                other => {
-                    return Err(diag::fatal(
-                        code::rt::VAR_TYPE,
-                        Boundary::Script,
-                        format!("下标必须是整数,得到 {}", other.type_name()),
-                    ))
+        for (pos, &expr) in plan.indices.iter().enumerate() {
+            if let Some(v) = self.eval_index_fast_int(expr)? {
+                indices.push(v);
+            } else {
+                // Slow path: evaluate remaining indices as Values first to preserve exact error ordering.
+                let mut values: smallvec::SmallVec<[Value; 4]> = smallvec::SmallVec::new();
+                for &i in &indices {
+                    values.push(Value::Int(i));
                 }
+                for &rem in &plan.indices[pos..] {
+                    values.push(self.eval_index_as_value(rem)?);
+                }
+                indices.clear();
+                for value in values {
+                    match value {
+                        Value::Int(v) => indices.push(v),
+                        other => {
+                            return Err(diag::fatal(
+                                code::rt::VAR_TYPE,
+                                Boundary::Script,
+                                format!("下标必须是整数,得到 {}", other.type_name()),
+                            ))
+                        }
+                    }
+                }
+                break;
             }
         }
         Ok(LValue {
@@ -847,10 +1173,11 @@ fn underflow(ins: &RawInstr) -> yu_log::Diag {
     )
 }
 
-fn pop_val(
+#[inline]
+fn pop_val<A: VarAccess + ?Sized>(
     stack: &mut Vec<Slot>,
     ins: &RawInstr,
-    access: &mut dyn VarAccess,
+    access: &mut A,
 ) -> Result<Value, yu_log::Diag> {
     match stack.pop() {
         Some(Slot::Val(v)) => Ok(v),
@@ -1759,5 +2086,72 @@ mod self_delimited_tests {
     fn unclosed_without_tail_is_none() {
         let window = b"\x4d\x04\x00\x22\x99\xe1\x91";
         assert!(decode_self_delimited(window, b"\x97", yu_format::Codec::Gbk).is_none());
+    }
+
+    #[test]
+    fn simple_expr_folds_unary_minus_binop3_and_var_op_var_index() {
+        let mk = |op: u8, payload: &[u8]| RawInstr {
+            offset: 0,
+            op,
+            payload: payload.to_vec(),
+        };
+        let var_at = |id: u16| {
+            let mut p = vec![0x40];
+            p.extend_from_slice(&id.to_le_bytes());
+            mk(0x48, &p)
+        };
+        let idx_var_at = |id: u16| {
+            let mut p = vec![0x40];
+            p.extend_from_slice(&id.to_le_bytes());
+            mk(0x76, &p)
+        };
+        // `@10 == -1` => BinOp(Var(10), Const(-1), 0x3d)
+        let neg_cmp = [var_at(10), mk(0x42, &[1]), mk(0x52, &[]), mk(0x3d, &[])];
+        assert_eq!(
+            simple_expr(&neg_cmp),
+            Some(SimpleExpr::BinOp {
+                lhs: SimpleAtom::Var(VarRef::new(VarSpace::At, 10)),
+                rhs: SimpleAtom::Const(-1),
+                op: 0x3d,
+            })
+        );
+        // `(@10 + @11) == -2` => BinOp3
+        let binop3 = [
+            var_at(10),
+            var_at(11),
+            mk(0x2b, &[]),
+            mk(0x42, &[2]),
+            mk(0x52, &[]),
+            mk(0x3d, &[]),
+        ];
+        assert_eq!(
+            simple_expr(&binop3),
+            Some(SimpleExpr::BinOp3 {
+                a: SimpleAtom::Var(VarRef::new(VarSpace::At, 10)),
+                b: SimpleAtom::Var(VarRef::new(VarSpace::At, 11)),
+                op1: 0x2b,
+                c: SimpleAtom::Const(-2),
+                op2: 0x3d,
+            })
+        );
+        // `@100[@10 + @11]` => Array1 with IndexExpr::VarOpVar
+        let indexed = [
+            idx_var_at(100),
+            var_at(10),
+            var_at(11),
+            mk(0x2b, &[]),
+            mk(0x29, &[]),
+        ];
+        assert_eq!(
+            simple_expr(&indexed),
+            Some(SimpleExpr::Atom(SimpleAtom::Array1 {
+                var: VarRef::new(VarSpace::At, 100),
+                idx: IndexExpr::VarOpVar {
+                    lhs: VarRef::new(VarSpace::At, 10),
+                    op: 0x2b,
+                    rhs: VarRef::new(VarSpace::At, 11),
+                },
+            }))
+        );
     }
 }

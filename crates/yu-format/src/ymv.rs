@@ -84,10 +84,8 @@ pub struct Ymv<'a> {
 }
 
 impl<'a> Ymv<'a> {
-    /// 解析头部与三张表,并校验所有帧段都落在文件内。
-    ///
-    /// `origin` 只用于诊断定位(资产路径)。
-    pub fn parse(buf: &'a [u8], origin: &[u8]) -> Result<Self, Diag> {
+    /// Parse only the 32-byte `YSMV` header (`+0x00..+0x20`) without reading the full file.
+    pub fn parse_header(buf: &[u8], origin: &[u8]) -> Result<YmvInfo, Diag> {
         if buf.len() < HEADER_BYTES {
             return Err(truncated(origin, HEADER_BYTES, buf.len(), "YSMV 头"));
         }
@@ -107,6 +105,22 @@ impl<'a> Ymv<'a> {
                 .at_data(origin, 8)
                 .with_detail("帧数为 0(官方解析器会按 0 帧建结构,无法出图)".to_string()));
         }
+        Ok(YmvInfo {
+            version,
+            frames,
+            width: u32_at(buf, 0x10),
+            height: u32_at(buf, 0x14),
+            fps: u32_at(buf, 0x18),
+            has_alpha: alpha_flag == 1,
+        })
+    }
+
+    /// 解析头部与三张表,并校验所有帧段都落在文件内。
+    ///
+    /// `origin` 只用于诊断定位(资产路径)。
+    pub fn parse(buf: &'a [u8], origin: &[u8]) -> Result<Self, Diag> {
+        let info = Self::parse_header(buf, origin)?;
+        let frames = info.frames;
         let frames_usize = frames as usize;
         let table_bytes = frames_usize
             .checked_mul(12)
@@ -119,14 +133,7 @@ impl<'a> Ymv<'a> {
         }
         let ymv = Self {
             buf,
-            info: YmvInfo {
-                version,
-                frames,
-                width: u32_at(buf, 0x10),
-                height: u32_at(buf, 0x14),
-                fps: u32_at(buf, 0x18),
-                has_alpha: alpha_flag == 1,
-            },
+            info,
             tables: HEADER_BYTES,
             color_lens: HEADER_BYTES + frames_usize * 4,
             alpha_lens: HEADER_BYTES + frames_usize * 8,
@@ -249,28 +256,105 @@ pub struct DecryptedYmv {
     spans: Vec<(usize, usize, usize)>,
 }
 
+/// Lightweight header + frame-span index parsed from only the first `32 + frames * 12` bytes,
+/// enabling on-demand per-frame range reads without loading multi-MB `.ymv` files up front.
+#[derive(Clone, Debug)]
+pub struct YmvIndex {
+    info: YmvInfo,
+    spans: Vec<(u64, usize, usize)>,
+}
+
+impl YmvIndex {
+    /// Total prefix byte length (`HEADER_BYTES + frames * 12`) required for [`Self::parse_tables`].
+    pub fn tables_len(info: YmvInfo, origin: &[u8]) -> Result<usize, Diag> {
+        let frames_usize = info.frames as usize;
+        let table_bytes = frames_usize
+            .checked_mul(12)
+            .ok_or_else(|| limit_diag(origin, 8, "帧数 × 12 溢出 32 位"))?;
+        HEADER_BYTES
+            .checked_add(table_bytes)
+            .ok_or_else(|| limit_diag(origin, 8, "表区终点溢出"))
+    }
+
+    /// Parse header + three frame tables from a prefix buffer, validating every span against `file_len`.
+    pub fn parse_tables(buf: &[u8], file_len: u64, origin: &[u8]) -> Result<Self, Diag> {
+        let info = Ymv::parse_header(buf, origin)?;
+        let tables_end = Self::tables_len(info, origin)?;
+        if buf.len() < tables_end {
+            return Err(truncated(origin, tables_end, buf.len(), "YSMV 三张表"));
+        }
+        let frames_usize = info.frames as usize;
+        let color_lens = HEADER_BYTES + frames_usize * 4;
+        let alpha_lens = HEADER_BYTES + frames_usize * 8;
+        let tables_end_u64 = tables_end as u64;
+        let mut spans = Vec::with_capacity(frames_usize);
+        for i in 0..frames_usize {
+            let start = u64::from(u32_at(buf, HEADER_BYTES + i * 4));
+            let color_len = u32_at(buf, color_lens + i * 4) as usize;
+            let alpha_len = if info.has_alpha {
+                u32_at(buf, alpha_lens + i * 4) as usize
+            } else {
+                0
+            };
+            let end = start
+                .checked_add(color_len as u64)
+                .and_then(|v| v.checked_add(alpha_len as u64))
+                .ok_or_else(|| {
+                    Diag::fatal(code::LIMIT, Boundary::Format)
+                        .at_data(origin, tables_end_u64)
+                        .with_detail(format!("第 {i} 帧段区间溢出"))
+                })?;
+            if end > file_len || start < tables_end_u64 {
+                return Err(Diag::fatal(code::LIMIT, Boundary::Format)
+                    .at_data(origin, tables_end_u64)
+                    .with_detail(format!(
+                        "第 {i} 帧的段区间越界(偏移/长度表与文件长度 {file_len} 不自洽)"
+                    )));
+            }
+            spans.push((start, color_len, alpha_len));
+        }
+        Ok(Self { info, spans })
+    }
+
+    #[must_use]
+    pub fn info(&self) -> YmvInfo {
+        self.info
+    }
+
+    #[must_use]
+    pub fn frame_span(&self, index: u32) -> Option<(u64, usize, usize)> {
+        self.spans.get(index as usize).copied()
+    }
+}
+
 impl DecryptedYmv {
     /// 读入整份字节并解混淆所有平面(官方 `0x459094` 的等价形态)。
     pub fn parse(bytes: &[u8], origin: &[u8]) -> Result<Self, Diag> {
-        let borrowed = Ymv::parse(bytes, origin)?;
-        let mut buf = bytes.to_vec();
-        let mut spans = Vec::with_capacity(borrowed.frames() as usize);
-        for i in 0..borrowed.frames() {
-            let (start, color_len, alpha_len) = borrowed
-                .frame_spans(i)
-                .ok_or_else(|| limit_diag(origin, 0, format!("第 {i} 帧段区间不可读")))?;
+        Self::from_vec(bytes.to_vec(), origin)
+    }
+
+    /// Take ownership of full `.ymv` bytes and decrypt all planes in place (avoids duplicating multi-MB buffer).
+    pub fn from_vec(mut buf: Vec<u8>, origin: &[u8]) -> Result<Self, Diag> {
+        let (info, spans) = {
+            let borrowed = Ymv::parse(&buf, origin)?;
+            let mut spans = Vec::with_capacity(borrowed.frames() as usize);
+            for i in 0..borrowed.frames() {
+                spans.push(
+                    borrowed
+                        .frame_spans(i)
+                        .ok_or_else(|| limit_diag(origin, 0, format!("第 {i} 帧段区间不可读")))?,
+                );
+            }
+            (borrowed.info(), spans)
+        };
+        for &(start, color_len, alpha_len) in &spans {
             let color_end = start + color_len;
             decrypt_in_place(&mut buf[start..color_end]);
             if alpha_len > 0 {
                 decrypt_in_place(&mut buf[color_end..color_end + alpha_len]);
             }
-            spans.push((start, color_len, alpha_len));
         }
-        Ok(Self {
-            buf,
-            info: borrowed.info(),
-            spans,
-        })
+        Ok(Self { buf, info, spans })
     }
 
     /// 元数据。

@@ -62,23 +62,21 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
                     "无调用帧却读 _PINT/_PFLT/_PSTR",
                 )
             })?;
+            let slot = frame.slots.as_ref().and_then(|s| s.args[n].as_ref());
             match name {
-                "_PINT" => Ok(frame.args[n].clone().unwrap_or(Value::Int(0))),
-                "_PFLT" => Ok(Value::Float(
-                    frame.args[n]
-                        .as_ref()
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
-                )),
-                _ => Ok(frame.args[n]
-                    .clone()
-                    .unwrap_or_else(|| Value::Str(Vec::new()))),
+                "_PINT" => Ok(slot.cloned().unwrap_or(Value::Int(0))),
+                "_PFLT" => Ok(Value::Float(slot.and_then(|v| v.as_f64()).unwrap_or(0.0))),
+                _ => Ok(slot.cloned().unwrap_or_else(|| Value::Str(Vec::new()))),
             }
         }
         "_PFLG" => {
             let n = param_index(indices)?;
             Ok(Value::Int(
-                st.frames.last().map(|f| f.arg_flags[n] as i64).unwrap_or(0),
+                st.frames
+                    .last()
+                    .and_then(|f| f.slots.as_ref())
+                    .map(|s| s.arg_flags[n] as i64)
+                    .unwrap_or(0),
             ))
         }
         "_RINT" | "_RFLT" | "_RSTR" => {
@@ -90,23 +88,21 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
                     "无调用帧却读 _RINT/_RFLT/_RSTR",
                 )
             })?;
+            let slot = frame.slots.as_ref().and_then(|s| s.ret[n].as_ref());
             match name {
-                "_RINT" => Ok(frame.ret[n].clone().unwrap_or(Value::Int(0))),
-                "_RFLT" => Ok(Value::Float(
-                    frame.ret[n]
-                        .as_ref()
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0),
-                )),
-                _ => Ok(frame.ret[n]
-                    .clone()
-                    .unwrap_or_else(|| Value::Str(Vec::new()))),
+                "_RINT" => Ok(slot.cloned().unwrap_or(Value::Int(0))),
+                "_RFLT" => Ok(Value::Float(slot.and_then(|v| v.as_f64()).unwrap_or(0.0))),
+                _ => Ok(slot.cloned().unwrap_or_else(|| Value::Str(Vec::new()))),
             }
         }
         "_RFLG" => {
             let n = param_index(indices)?;
             Ok(Value::Int(
-                st.frames.last().map(|f| f.ret_flags[n] as i64).unwrap_or(0),
+                st.frames
+                    .last()
+                    .and_then(|f| f.slots.as_ref())
+                    .map(|s| s.ret_flags[n] as i64)
+                    .unwrap_or(0),
             ))
         }
 

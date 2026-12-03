@@ -312,6 +312,31 @@ impl GpuContext {
         })
     }
 
+    /// Assemble a [`GpuContext`] from host-initialized wgpu handles (e.g. browser OffscreenCanvas
+    /// WebGL2/WebGPU surface-bound adapter and device).
+    pub fn from_parts(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        text_storage: bool,
+    ) -> Self {
+        let info = adapter.get_info();
+        let adapter_info = AdapterSummary::from_info(&info);
+        device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
+            log::error!(target: "yu-render", "[wgpu] uncaptured error: {error:?}");
+        }));
+        Self {
+            instance,
+            adapter,
+            adapter_info,
+            device,
+            queue,
+            backend: info.backend,
+            text_storage,
+        }
+    }
+
     /// `max_texture_dimension_2d`;所有离屏/屏幕目标都要先过这个门。
     pub fn max_texture_dimension_2d(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
@@ -343,6 +368,9 @@ impl GpuContext {
     /// 作用域必须嵌套 pop(先 Validation 后 OOM):只抓 OOM 会让同一次
     /// 创建里的校验错误逃逸成 panic(实测修 OOM 时引入的回归)。
     pub fn checked_oom<T>(&self, what: &str, f: impl FnOnce() -> T) -> Result<T, Diag> {
+        if self.backend == wgpu::Backend::BrowserWebGpu {
+            return Ok(f());
+        }
         let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let value = f();
@@ -372,6 +400,9 @@ impl GpuContext {
         what: &str,
         f: impl FnOnce() -> T,
     ) -> Result<T, Diag> {
+        if self.backend == wgpu::Backend::BrowserWebGpu {
+            return Ok(f());
+        }
         let guard = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let value = f();
         match pollster::block_on(guard.pop()) {

@@ -138,4 +138,16 @@ impl yu_rt::event::SaveHost for SaveHost {
     ) -> Result<yu_rt::event::CapturedImage, Diag> {
         self.lock().load_image(file, dno)
     }
+
+    fn file_exists(&self, path: &std::path::Path) -> Option<bool> {
+        Some(self.lock().fs().exists(path))
+    }
+
+    fn file_size(&self, path: &std::path::Path) -> Option<Option<u64>> {
+        Some(self.lock().fs().file_size(path))
+    }
+
+    fn dir_exists(&self, path: &std::path::Path) -> Option<bool> {
+        Some(self.lock().fs().is_dir(path))
+    }
 }

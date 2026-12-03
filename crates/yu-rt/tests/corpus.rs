@@ -827,7 +827,7 @@ fn loose_and_packed_eris_are_execution_equivalent() {
         }
         let mut h = String::new();
         for (r, slot) in vm.store().iter() {
-            h.push_str(&format!("{}={:?};", r.display(), slot.data));
+            h.push_str(&format!("{}={:?};", r.display(), slot.to_values()));
         }
         (counts, errors, yu_rt::sysvar_abi::sha256_hex(h.as_bytes()))
     };

@@ -432,6 +432,9 @@ pub trait GraphicsHost {
     fn restore_layer(&mut self, _id: &[u8], _image: &CapturedImage) -> Result<bool, Diag> {
         Ok(false)
     }
+
+    /// 取走刚由 `CG[FILE]` 登记、尚未发远程预取的资产键提示(默认空操作)。
+    fn take_prefetch_hints(&mut self, _out: &mut Vec<Vec<u8>>) {}
 }
 
 /// 影片画面在**窗口坐标系**下的位置与尺寸(官方 `0x801764..0x801770`)。
@@ -871,6 +874,26 @@ pub trait SaveHost {
             "LOAD",
             "宿主未实现 LOAD[ID] 图像块",
         ))
+    }
+
+    /// 查询 save 根文件系统上指定路径是否存在（`FILEINFO[EXIST]` 散盘支）。
+    /// 返回 `Some(bool)` 时由宿主端口裁决（wasm 等无 `std::fs` 平台走 `SaveFs`）；
+    /// 返回 `None` 时由 VM 退回 `std::fs`。
+    fn file_exists(&self, _path: &std::path::Path) -> Option<bool> {
+        None
+    }
+
+    /// 查询 save 根文件系统上指定常规文件的字节长度（`FILEINFO[SIZE]` 散盘支）。
+    /// 返回 `Some(Some(len))` 表示常规文件字节数，`Some(None)` 表示不存在或非文件；
+    /// 返回 `None` 时由 VM 退回 `std::fs::metadata`。
+    fn file_size(&self, _path: &std::path::Path) -> Option<Option<u64>> {
+        None
+    }
+
+    /// 查询宿主文件系统上指定目录是否存在（`FILEINFO[FOLDER EXIST]` 散盘支）。
+    /// 返回 `Some(bool)` 时由宿主端口裁决；返回 `None` 时由 VM 退回 `std::fs`。
+    fn dir_exists(&self, _path: &std::path::Path) -> Option<bool> {
+        None
     }
 }
 

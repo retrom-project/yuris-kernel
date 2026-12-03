@@ -1262,6 +1262,182 @@ fn frozen_copy_is_not_replayed_every_frame() {
     assert!(!copy_to_dst(&gfx), "已冻结 COPY 不应逐帧重放");
 }
 
+/// 跨帧复用同名临时层(`sp.tmpB`)做 MERGE 时,目标缓冲(`SPLBUF802`)在早先帧
+/// 已经写入的跨层 MERGE 不得被 `create_image` 或 `CG[FILE]` 换图删掉。
+/// 否则目标层只剩 `RECTPAINT3 SET=0` 清空头部区域,眨眼/差分帧会出现头部缺失。
+#[test]
+fn cross_frame_tmp_layer_reuse_preserves_asset_merge_into_live_buffer() {
+    let table = table();
+    let mut gfx = state();
+
+    // Frame 1: build SPLBUF802 from body + clear head rect + MERGE head_blink via sp.tmpB + CGEND sp.tmpB.
+    gfx.consume_events(&[
+        frame_start(1),
+        create(&table, "SPLBUF801", "body_open", 1, 256),
+        create(&table, "SPLBUF802", "", 2, 256),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("SPLBUF801")),
+                arg(&table, "CGACT", "ID2", s("SPLBUF802")),
+                arg(&table, "CGACT", "COPY2", i(1)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("SPLBUF802")),
+                arg(&table, "CGACT", "RECTPAINT3", i(1)),
+                arg(&table, "CGACT", "SET", i(0)),
+                arg(&table, "CGACT", "X", i(0)),
+                arg(&table, "CGACT", "Y", i(0)),
+                arg(&table, "CGACT", "X2", i(100)),
+                arg(&table, "CGACT", "Y2", i(50)),
+            ],
+        ),
+        create(&table, "sp.tmpB", "head_blink", 3, 256),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("sp.tmpB")),
+                arg(&table, "CGACT", "ID2", s("SPLBUF802")),
+                arg(&table, "CGACT", "MERGE", i(1)),
+            ],
+        ),
+        call(
+            1,
+            "CGEND",
+            vec![arg(&table, "CGEND", "ID", s("sp.tmpB"))],
+        ),
+        frame_end(1),
+    ]);
+    let _ = gfx.frame();
+
+    // Frame 2: recreate sp.tmpB with a different asset (triggers create_image) and also rebind in-place (triggers prune_rebound_image_ops).
+    gfx.consume_events(&[
+        frame_start(2),
+        create(&table, "SPLBUF701", "other_body", 4, 256),
+        create(&table, "sp.tmpB", "other_face_1", 5, 256),
+        call(
+            2,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("sp.tmpB")),
+                arg(&table, "CGACT", "ID2", s("SPLBUF701")),
+                arg(&table, "CGACT", "MERGE", i(1)),
+            ],
+        ),
+        // Rebind sp.tmpB in place without CGEND.
+        call(
+            2,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("sp.tmpB")),
+                arg(&table, "CG", "FILE", s("other_face_2")),
+            ],
+        ),
+        frame_end(2),
+    ]);
+
+    let f = gfx.frame();
+    let merge_into_802: Vec<&yu_gfx::ImageOp> = f
+        .passes
+        .iter()
+        .flat_map(|p| p.ops.iter())
+        .filter_map(|op| match op {
+            Op::Image(img)
+                if img.action == yu_gfx::ImageAction::Merge
+                    && img.target.as_ref().map(|t| t.display()).as_deref()
+                        == Some(":/W0/SPLBUF802") =>
+            {
+                Some(img)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        merge_into_802.len(),
+        1,
+        "SPLBUF802's head_blink MERGE must survive later-frame reuse and rebind of sp.tmpB"
+    );
+    assert_eq!(
+        merge_into_802[0].source_texture,
+        Some(TextureRef::Asset(b"head_blink".to_vec())),
+        "MERGE must keep its command-time immutable Asset source_texture"
+    );
+}
+
+/// Rebinding a scratch layer with a non-immutable source (blank SolidBlack1x1) must
+/// prune cross-layer ops reading it AND decrement `image_target_counts` cleanly so
+/// subsequent frames do not retain stale counts or emit phantom passes.
+#[test]
+fn rebind_prunes_non_immutable_cross_layer_op_and_updates_indices() {
+    let table = table();
+    let mut gfx = state();
+    gfx.consume_events(&[
+        frame_start(1),
+        create(&table, "DST", "body", 1, 256),
+        // Create blank SolidBlack1x1 scratch layer (non-immutable source).
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("TMP")),
+                arg(&table, "CG", "SX", i(16)),
+                arg(&table, "CG", "SY", i(16)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("TMP")),
+                arg(&table, "CGACT", "ID2", s("DST")),
+                arg(&table, "CGACT", "MERGE", i(1)),
+            ],
+        ),
+        // Rebind TMP in place to an Asset: prior SolidBlack1x1 MERGE into DST is pruned.
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("TMP")),
+                arg(&table, "CG", "FILE", s("real_head")),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    let f1 = gfx.frame();
+    let dst_ops: usize = f1
+        .passes
+        .iter()
+        .flat_map(|p| p.ops.iter())
+        .filter(|op| {
+            matches!(
+                op,
+                Op::Image(img)
+                    if img.target.as_ref().map(|t| t.display()).as_deref() == Some(":/W0/DST")
+            )
+        })
+        .count();
+    assert_eq!(dst_ops, 0, "non-immutable cross-layer op must be pruned on rebind");
+
+    // Deleting DST afterwards must not panic or trip stale index counts.
+    gfx.consume_events(&[
+        frame_start(2),
+        call(2, "CGEND", vec![arg(&table, "CGEND", "ID", s("DST"))]),
+        frame_end(2),
+    ]);
+    let f2 = gfx.frame();
+    assert!(
+        !f2.layers.iter().any(|l| l.id.display() == ":/W0/DST"),
+        "DST deleted cleanly after pruned cross-layer op"
+    );
+}
+
 /// 逐字字形链在**同一暂存层跨字复用** + **原地 `SIZE`** 时必须持续降级。
 ///
 /// 真实形态(v555 `<v555-patches>` 的 `es.ZENKAKU.DRAW.ONE`,s48 pc193..207):
@@ -1357,5 +1533,63 @@ fn glyph_chain_survives_inline_size_and_tmp_text_accumulation() {
         (draws[0].image.as_ref().unwrap().width, draws[0].image.as_ref().unwrap().height),
         (45, 45),
         "原地 SIZE5 的目标尺寸必须并入候选绘制尺寸"
+    );
+}
+
+#[test]
+fn invalidate_baked_replays_live_ops_and_prefetch_hints_drain_once() {
+    let table = table();
+    let mut gfx = state();
+    gfx.consume_events(&[
+        frame_start(1),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("BG")),
+                arg(&table, "CG", "FILE", s("cg/bg01")),
+                arg(&table, "CG", "E", i(1)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("BG")),
+                arg(&table, "CGACT", "MEIDO", i(1)),
+                arg(&table, "CGACT", "SET", i(128)),
+            ],
+        ),
+        frame_end(1),
+    ]);
+
+    let mut hints = Vec::new();
+    gfx.take_prefetch_hints(&mut hints);
+    assert_eq!(hints, vec![b"cg/bg01".to_vec()]);
+    hints.clear();
+    gfx.take_prefetch_hints(&mut hints);
+    assert!(hints.is_empty(), "prefetch hints must drain once");
+
+    let count_img_ops = |f: &yu_gfx::CompositorFrame| -> usize {
+        f.passes
+            .iter()
+            .flat_map(|p| p.ops.iter())
+            .filter(|op| matches!(op, yu_gfx::Op::Image(_)))
+            .count()
+    };
+    let f1 = gfx.frame();
+    assert!(count_img_ops(&f1) >= 1, "frame 1 emits live MEIDO op");
+    gfx.commit_baked(&[]);
+
+    gfx.consume_events(&[frame_start(2), frame_end(2)]);
+    let f2 = gfx.frame();
+    assert_eq!(count_img_ops(&f2), 0, "baked MEIDO op omitted on frame 2");
+
+    // Simulate GPU context loss + restore: invalidate_baked must cause frame 3 to replay it.
+    gfx.invalidate_baked();
+    let f3 = gfx.frame();
+    assert!(
+        count_img_ops(&f3) >= 1,
+        "invalidate_baked must replay live image ops onto recreated GPU context"
     );
 }

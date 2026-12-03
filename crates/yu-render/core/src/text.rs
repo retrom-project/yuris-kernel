@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::time::Instant;
+use yu_log::clock::Instant;
 
 use rustc_hash::FxHashMap;
 

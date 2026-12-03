@@ -69,7 +69,7 @@ fn main() {
                 continue;
             }
             let vals: Vec<String> = slot
-                .data
+                .to_values()
                 .iter()
                 .take(12)
                 .map(|v| match v {

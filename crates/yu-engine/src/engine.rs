@@ -8,14 +8,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use yu_log::clock::Instant;
 
 use crate::host_paths::{HostPathOverrides, PlatformHome as HostPlatformHome};
 use yu_backend_soft::{frame_has_drawable_output, SoftRenderer};
+#[cfg(feature = "wgpu")]
 use yu_backend_wgpu::{DeviceOptions, GpuBackend, WgpuRenderer};
 use yu_gfx::{
-    json, probe_order_from_codes, probe_order_from_codes_v500, CompositorFrame, GfxConfig,
-    GfxHost, GfxState, Op, PassTarget, SizeU32, TextureRef, TextureSampler, Viewport,
+    json, probe_order_from_codes, probe_order_from_codes_v500, CompositorFrame, GfxConfig, GfxHost,
+    GfxState, Op, PassTarget, SizeU32, TextureRef, TextureSampler, Viewport,
 };
 use yu_render_core::{png, RenderPhases, RenderReport, Surface, TextureStore};
 use yu_rt::input::{InputFrame, InputTimeline};
@@ -184,7 +185,7 @@ pub enum Lifecycle {
     /// 种情形;这里把它们拆开是为了让宿主能区分"脚本明确要求退出进程"
     /// 与"主任务没了,已无内容可推进"。
     ///
-    /// 官方 0.495 的进程收尾链只取证到 `END` 分支(`[0x80152c]` + 
+    /// 官方 0.495 的进程收尾链只取证到 `END` 分支(`[0x80152c]` +
     /// `CreateProcessA`,REA 0x403e78);"主脚本走完"之后官方是否立即退出
     /// **未取证**,因此宿主可按需处理(Android 视为可退出:已无内容推进)。
     Finished,
@@ -222,7 +223,11 @@ impl Lifecycle {
     /// [`Lifecycle::is_terminal`] 判断关窗。
     #[must_use]
     pub const fn host_code(self) -> i32 {
-        if self.is_terminal() { 1 } else { 0 }
+        if self.is_terminal() {
+            1
+        } else {
+            0
+        }
     }
 }
 
@@ -275,9 +280,7 @@ impl CompatMode {
             "auto" => Ok(Self::Auto),
             "strict" => Ok(Self::Strict),
             "loose" => Ok(Self::Loose),
-            other => Err(format!(
-                "未知兼容模式 `{other}`(只接受 auto|strict|loose)"
-            )),
+            other => Err(format!("未知兼容模式 `{other}`(只接受 auto|strict|loose)")),
         }
     }
 
@@ -326,6 +329,8 @@ pub struct EngineOptions {
     /// 用例/服务注入的可写根(存档域宿主在该目录下允许 FILEACT 落盘;
     /// SAVE 刷盘仍受 DIV-RT-042 契约门禁)。
     pub save_root: Option<std::path::PathBuf>,
+    /// 宿主注入的存档文件系统端口(`None` = `NativeSaveFs`)。
+    pub save_fs: Option<yu_save::SaveFsHandle>,
     /// `MATH3D` 位置缩放(引擎构建级常量)。
     ///
     /// `None` = 自动识别:扫描工程根官方 exe 的构建指纹(唯一 double 1.28
@@ -338,6 +343,7 @@ pub struct EngineOptions {
     /// `Some` = 直接用(宿主决定底层接口与回退顺序:Android 模拟器的
     /// gfxstream Vulkan 会在 `vkQueueSubmit` 内崩溃,需要由宿主选 GLES);
     /// `None` = 按 [`Self::gpu_backend`]/[`Self::gpu_adapter`] 在引擎内创建。
+    #[cfg(feature = "wgpu")]
     pub gpu_context: Option<yu_backend_wgpu::GpuContext>,
     /// 宿主附加字体字节(跨平台注入口,见
     /// [`yu_render_core::TextComposer::add_font_bytes`])。无系统字体的目标
@@ -362,6 +368,7 @@ pub struct EngineOptions {
     ///
     /// 与 Android `RunConfig.gpu_backend` 同一份取值表
     /// ([`yu_backend_wgpu::GpuBackend`]);默认 `Auto`。
+    #[cfg(feature = "wgpu")]
     pub gpu_backend: GpuBackend,
     /// 适配器名称子串(仅 `backend=wgpu` 且宿主未预建上下文时使用)。
     pub gpu_adapter: Option<String>,
@@ -418,6 +425,7 @@ impl Default for EngineOptions {
         Self {
             render: true,
             tuning: yu_render_core::RenderTuning::default(),
+            #[cfg(feature = "wgpu")]
             gpu_backend: GpuBackend::Auto,
             gpu_adapter: None,
             backend: Backend::Soft,
@@ -432,7 +440,9 @@ impl Default for EngineOptions {
             media_readonly: false,
             reconcile: false,
             save_root: None,
+            save_fs: None,
             math3d_position_scale: None,
+            #[cfg(feature = "wgpu")]
             gpu_context: None,
             font_bytes: Vec::new(),
             warm_text: false,
@@ -696,6 +706,7 @@ pub fn frame_total_to_diag(frame_diag: &yu_gfx::FrameDiag) -> yu_log::Diag {
 
 enum Renderer {
     Soft(SoftRenderer),
+    #[cfg(feature = "wgpu")]
     Wgpu {
         renderer: Box<WgpuRenderer>,
         /// 首帧对账用的软后端;对账通过后释放。
@@ -709,6 +720,7 @@ impl Renderer {
     fn backend_name(&self) -> &'static str {
         match self {
             Renderer::Soft(_) => "soft",
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { .. } => "wgpu",
         }
     }
@@ -720,6 +732,7 @@ impl Renderer {
     fn reset(&mut self) {
         match self {
             Renderer::Soft(renderer) => renderer.reset(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu {
                 renderer, check, ..
             } => {
@@ -735,6 +748,7 @@ impl Renderer {
     fn preload_assets(&mut self, keys: &[Vec<u8>]) -> (u64, u64) {
         match self {
             Renderer::Soft(renderer) => renderer.preload_assets(keys),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.preload_assets(keys),
         }
     }
@@ -743,6 +757,7 @@ impl Renderer {
     fn asset_cached(&self, key: &[u8]) -> bool {
         match self {
             Renderer::Soft(renderer) => renderer.asset_cached(key),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.asset_cached(key),
         }
     }
@@ -751,6 +766,7 @@ impl Renderer {
     fn prefetch_assets(&mut self, keys: &[Vec<u8>]) -> u64 {
         match self {
             Renderer::Soft(renderer) => renderer.prefetch_assets(keys),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.prefetch_assets(keys),
         }
     }
@@ -758,6 +774,7 @@ impl Renderer {
     fn prefetch_enabled(&self) -> bool {
         match self {
             Renderer::Soft(renderer) => renderer.prefetch_enabled(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.prefetch_enabled(),
         }
     }
@@ -769,6 +786,7 @@ impl Renderer {
     fn add_font_bytes(&mut self, bytes: &[Vec<u8>]) {
         match self {
             Renderer::Soft(renderer) => renderer.text_composer().add_font_bytes(bytes),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu {
                 renderer, check, ..
             } => {
@@ -786,6 +804,7 @@ impl Renderer {
     pub fn warm_text(&mut self) {
         match self {
             Renderer::Soft(renderer) => renderer.warm_text(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu {
                 renderer, check, ..
             } => {
@@ -802,6 +821,7 @@ impl Renderer {
     pub fn font_summary(&self) -> Option<&str> {
         match self {
             Renderer::Soft(renderer) => renderer.font_summary(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.font_summary(),
         }
     }
@@ -810,6 +830,7 @@ impl Renderer {
     fn force_font(&self) -> Option<&str> {
         match self {
             Renderer::Soft(renderer) => renderer.force_font(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.force_font(),
         }
     }
@@ -817,6 +838,7 @@ impl Renderer {
     fn set_force_font(&mut self, family: Option<String>) {
         match self {
             Renderer::Soft(renderer) => renderer.set_force_font(family),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.set_force_font(family),
         }
     }
@@ -824,6 +846,7 @@ impl Renderer {
     fn set_default_font(&mut self, family: Option<String>) {
         match self {
             Renderer::Soft(renderer) => renderer.text_composer().set_default_font(family),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu {
                 renderer, check, ..
             } => {
@@ -838,6 +861,7 @@ impl Renderer {
     fn host_default_cp932(&mut self) -> Option<Vec<u8>> {
         match self {
             Renderer::Soft(renderer) => renderer.text_composer().host_default_cp932(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.text_composer().host_default_cp932(),
         }
     }
@@ -845,7 +869,10 @@ impl Renderer {
     fn engine_default_names_cp932(&mut self) -> Vec<Vec<u8>> {
         match self {
             Renderer::Soft(renderer) => renderer.text_composer().engine_default_names_cp932(),
-            Renderer::Wgpu { renderer, .. } => renderer.text_composer().engine_default_names_cp932(),
+            #[cfg(feature = "wgpu")]
+            Renderer::Wgpu { renderer, .. } => {
+                renderer.text_composer().engine_default_names_cp932()
+            }
         }
     }
 
@@ -853,6 +880,7 @@ impl Renderer {
     fn set_text_tunnel(&mut self, tunnel: Option<yu_format::text::TunnelTable>) {
         match self {
             Renderer::Soft(renderer) => renderer.text_composer().set_tunnel(tunnel),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu {
                 renderer, check, ..
             } => {
@@ -868,6 +896,7 @@ impl Renderer {
     fn textures_mut(&mut self) -> &mut TextureStore {
         match self {
             Renderer::Soft(renderer) => renderer.textures_mut(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.textures_mut(),
         }
     }
@@ -880,6 +909,7 @@ impl Renderer {
     fn font_families(&mut self) -> Vec<Vec<u8>> {
         match self {
             Renderer::Soft(renderer) => renderer.text_composer().catalog_cp932(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.text_composer().catalog_cp932(),
         }
     }
@@ -893,6 +923,7 @@ impl Renderer {
                 let out = renderer.render_frame(frame);
                 Ok((out.surface, Arc::new(out.report), None))
             }
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu {
                 renderer, check, ..
             } => {
@@ -1012,6 +1043,10 @@ pub struct Engine {
     last_capture_ms: f64,
     /// 上一帧 `GfxState::frame()` 合成帧装配耗时(毫秒;含在 `tick_ms` 内)。
     last_frame_build_ms: f64,
+    /// 上一帧 VM 执行耗时(毫秒;含在 `tick_ms` 内)。
+    last_vm_ms: f64,
+    /// 上一帧文本同步耗时(毫秒;含在 `tick_ms` 内)。
+    last_text_ms: f64,
     /// 上一 tick 在命令时刻预热资产(`CG[FILE]`)的耗时/数量/失败数。
     last_preload_ms: f64,
     last_preload_assets: u64,
@@ -1131,6 +1166,7 @@ impl Engine {
         );
         let mut renderer = match opts.backend {
             Backend::Soft => Renderer::Soft(SoftRenderer::new_with_tuning(store, opts.tuning)),
+            #[cfg(feature = "wgpu")]
             Backend::Wgpu => {
                 // 宿主预建上下文优先(它知道该用 GLES 还是 Vulkan);
                 // 否则按 `EngineOptions.gpu_backend/gpu_adapter` 创建。
@@ -1166,9 +1202,16 @@ impl Engine {
                     configured,
                 }
             }
+            #[cfg(not(feature = "wgpu"))]
+            Backend::Wgpu => {
+                return Err(Failure::runtime(
+                    "wgpu backend is disabled in this build; use soft backend",
+                ));
+            }
         };
         if let Some(bridge) = capture_bridge.as_mut() {
             match &renderer {
+                #[cfg(feature = "wgpu")]
                 Renderer::Wgpu { renderer, .. } => {
                     bridge.set_source(renderer.snapshot_source());
                     bridge.set_eager(false);
@@ -1336,6 +1379,8 @@ impl Engine {
             last_render: None,
             last_capture_ms: 0.0,
             last_frame_build_ms: 0.0,
+            last_vm_ms: 0.0,
+            last_text_ms: 0.0,
             last_preload_ms: 0.0,
             last_preload_assets: 0,
             last_preload_errors: 0,
@@ -1429,6 +1474,7 @@ impl Engine {
 
     /// wgpu 渲染器(仅 `--backend wgpu`)。桌面宿主用它复用同一个
     /// instance/device/queue 创建窗口 surface,避免第二个 GPU 设备。
+    #[cfg(feature = "wgpu")]
     pub fn wgpu_renderer(&self) -> Option<&WgpuRenderer> {
         match &self.renderer {
             Renderer::Wgpu { renderer, .. } => Some(renderer),
@@ -1436,6 +1482,7 @@ impl Engine {
         }
     }
 
+    #[cfg(feature = "wgpu")]
     pub fn wgpu_renderer_mut(&mut self) -> Option<&mut WgpuRenderer> {
         match &mut self.renderer {
             Renderer::Wgpu { renderer, .. } => Some(renderer),
@@ -1502,6 +1549,7 @@ impl Engine {
     /// GPU 资源计数 `(合成目标, 组离屏, 快照)`;soft 后端为 `None`。
     pub fn gpu_resource_counts(&self) -> Option<(usize, usize, usize)> {
         match &self.renderer {
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => Some(renderer.resource_counts()),
             Renderer::Soft(_) => None,
         }
@@ -1510,6 +1558,7 @@ impl Engine {
     /// 全部 GPU 目标占用字节(诊断;soft 后端为 `None`)。
     pub fn target_bytes(&self) -> Option<usize> {
         match &self.renderer {
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => Some(renderer.target_bytes()),
             Renderer::Soft(_) => None,
         }
@@ -1518,6 +1567,16 @@ impl Engine {
     /// 上一帧合成帧装配耗时(`GfxState::frame()`;包含在 `tick_ms` 内)。
     pub fn frame_build_ms(&self) -> f64 {
         self.last_frame_build_ms
+    }
+
+    /// 上一帧 VM 执行耗时(毫秒;包含在 `tick_ms` 内)。
+    pub fn vm_ms(&self) -> f64 {
+        self.last_vm_ms
+    }
+
+    /// 上一帧文本同步耗时(毫秒;包含在 `tick_ms` 内)。
+    pub fn text_ms(&self) -> f64 {
+        self.last_text_ms
     }
 
     /// 上一 tick 命令时刻资产预热耗时(毫秒;含在 `tick_ms` 内)。
@@ -1640,7 +1699,9 @@ impl Engine {
                         summary.copy_ops += 1;
                         copy_chain.push(format!(
                             "{:?}→{} {:?}",
-                            copy.source, copy.dest.display(), copy.kind
+                            copy.source,
+                            copy.dest.display(),
+                            copy.kind
                         ));
                         copy.dest.display()
                     }
@@ -1699,9 +1760,7 @@ impl Engine {
         summary.image_chain = image_chain;
         summary.copy_chain = copy_chain;
         summary.sprite_layers = sprite_layers;
-        let mut actions: Vec<(String, usize)> = image_actions
-            .into_iter()
-            .collect();
+        let mut actions: Vec<(String, usize)> = image_actions.into_iter().collect();
         actions.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         summary.image_actions = actions;
         if let Some(state) = &self.state {
@@ -1744,11 +1803,12 @@ impl Engine {
         Some(summary)
     }
 
-    /// 最近一帧的渲染阶段耗时(微秒;wgpu 后端;soft 为 `None`)。
+    /// 最近一帧的渲染阶段耗时(微秒)。
     pub fn render_phases(&self) -> Option<RenderPhases> {
         match &self.renderer {
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => Some(renderer.render_phases()),
-            Renderer::Soft(_) => None,
+            Renderer::Soft(renderer) => Some(renderer.render_phases()),
         }
     }
 
@@ -1757,6 +1817,7 @@ impl Engine {
     /// (默认关;不再把「没请求」报成 PENDING)。
     pub fn wgpu_reconciled(&self) -> Option<bool> {
         match &self.renderer {
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu {
                 check, configured, ..
             } => {
@@ -1772,6 +1833,7 @@ impl Engine {
     pub fn textures_cached(&self) -> usize {
         match &self.renderer {
             Renderer::Soft(r) => r.textures().cache_len(),
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.textures().cache_len(),
         }
     }
@@ -1780,6 +1842,7 @@ impl Engine {
     pub fn textures_decoded(&self) -> usize {
         match &self.renderer {
             Renderer::Soft(r) => r.textures().decoded_count() as usize,
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => renderer.textures().decoded_count() as usize,
         }
     }
@@ -1795,6 +1858,7 @@ impl Engine {
                 let store = r.textures();
                 (store.resident_bytes(), store.evicted_count())
             }
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => {
                 let store = renderer.textures();
                 (store.resident_bytes(), store.evicted_count())
@@ -2089,6 +2153,8 @@ impl Engine {
             }
         }
         let t_after_text = tick_started.elapsed();
+        self.last_vm_ms = t_vm.as_secs_f64() * 1000.0;
+        self.last_text_ms = (t_after_text - t_after_preload).as_secs_f64() * 1000.0;
         let build_started = Instant::now();
         let frame = self
             .state
@@ -2130,8 +2196,7 @@ impl Engine {
             }
             for draw in frame.text_draws.iter() {
                 let Some(image) = &draw.image else { continue };
-                if !self.renderer.asset_cached(&image.asset)
-                    && seen.insert(image.asset.as_slice())
+                if !self.renderer.asset_cached(&image.asset) && seen.insert(image.asset.as_slice())
                 {
                     missing_assets.push(image.asset.clone());
                 }
@@ -2182,7 +2247,11 @@ impl Engine {
         // 只有 WGPU 跨帧持有图像加工表面，可确认并省略已执行前缀。
         // Soft 每帧从完整命令链重建；它自己缓存不可变的 COPY 快照。
         if let Some(state) = &self.state {
-            if rendered_now && matches!(&self.renderer, Renderer::Wgpu { .. }) {
+            #[cfg(feature = "wgpu")]
+            let is_wgpu = matches!(&self.renderer, Renderer::Wgpu { .. });
+            #[cfg(not(feature = "wgpu"))]
+            let is_wgpu = false;
+            if rendered_now && is_wgpu {
                 state.borrow().commit_baked(&report.failed_targets);
             } else {
                 state.borrow().discard_baked();
@@ -2190,6 +2259,7 @@ impl Engine {
         }
         self.last_screen = screen;
         let render_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+        #[cfg(feature = "wgpu")]
         if let Renderer::Wgpu { renderer, .. } = &self.renderer {
             renderer.refresh_snapshot_registry();
         }
@@ -2209,6 +2279,7 @@ impl Engine {
             let fresh = bridge.0.borrow_mut().observe(&frame);
             if !fresh.is_empty() {
                 match &mut self.renderer {
+                    #[cfg(feature = "wgpu")]
                     Renderer::Wgpu { renderer, .. } => {
                         for id in fresh {
                             if let Some(surface) = renderer.read_snapshot(id) {
@@ -2223,13 +2294,8 @@ impl Engine {
                     }
                     Renderer::Soft(soft) => {
                         for id in fresh {
-                            if let Some(surface) = soft.snapshot_surface(id) {
-                                bridge.0.borrow_mut().insert_mirror(
-                                    id,
-                                    surface.width,
-                                    surface.height,
-                                    surface.rgba.clone(),
-                                );
+                            if let Some(surface) = soft.snapshot_surface_arc(id) {
+                                bridge.0.borrow_mut().insert_mirror_surface(id, surface);
                             }
                         }
                     }
@@ -2548,10 +2614,8 @@ impl Engine {
     #[doc(hidden)]
     pub fn debug_var_int(&self, id: u16) -> Option<i64> {
         self.vm.as_ref().and_then(|vm| {
-            vm.store().scalar_int(yu_rt::value::VarRef::new(
-                yu_rt::value::VarSpace::At,
-                id,
-            ))
+            vm.store()
+                .scalar_int(yu_rt::value::VarRef::new(yu_rt::value::VarSpace::At, id))
         })
     }
 
@@ -2560,7 +2624,7 @@ impl Engine {
     pub fn debug_var_value(&self, id: u16) -> Option<yu_rt::value::Value> {
         self.vm.as_ref().and_then(|vm| {
             let r = yu_rt::value::VarRef::new(yu_rt::value::VarSpace::Dollar, id);
-            vm.store().slot(r).and_then(|s| s.data.first().cloned())
+            vm.store().slot(r).and_then(|s| s.first_value())
         })
     }
 
@@ -2726,10 +2790,7 @@ impl Engine {
         // 音频主时钟必须在借用 `vm` 之前算:它要读 `self.sound`/`self.audio`。
         // 可听位置来自影片环读头 PTS(设备回调消费后前进),不是宿主报告的
         // 解码进度;暂停时冻结,不做墙钟外推。
-        let playing = self
-            .vm
-            .as_ref()
-            .is_some_and(|vm| vm.movie_state().playing);
+        let playing = self.vm.as_ref().is_some_and(|vm| vm.movie_state().playing);
         let av_clock = self.movie_audible_clock_ms(now_ms, playing);
         let Some(vm) = self.vm.as_mut() else {
             if let Some(state) = &state {
@@ -2776,8 +2837,16 @@ impl Engine {
         let (win_w, win_h) = (self.viewport.width as f64, self.viewport.height as f64);
         let (movie_w, movie_h) = media.map_or((win_w, win_h), |(w, h)| (w as f64, h as f64));
         // 缺省 SX/SY = 影片原始宽高 ⇒ 满屏(官方缺省值)。
-        let sx = if geometry.sx > 0.0 { geometry.sx } else { movie_w };
-        let sy = if geometry.sy > 0.0 { geometry.sy } else { movie_h };
+        let sx = if geometry.sx > 0.0 {
+            geometry.sx
+        } else {
+            movie_w
+        };
+        let sy = if geometry.sy > 0.0 {
+            geometry.sy
+        } else {
+            movie_h
+        };
         let width = (sx * win_w / movie_w.max(1.0)).round() as i64;
         let height = (sy * win_h / movie_h.max(1.0)).round() as i64;
         let rect = yu_gfx::RectI {
@@ -2786,10 +2855,12 @@ impl Engine {
             width: width.max(1),
             height: height.max(1),
         };
-        state.borrow_mut().set_movie_overlay(Some(yu_gfx::MovieOverlay {
-            asset: MOVIE_KEY.to_vec(),
-            rect,
-        }));
+        state
+            .borrow_mut()
+            .set_movie_overlay(Some(yu_gfx::MovieOverlay {
+                asset: MOVIE_KEY.to_vec(),
+                rect,
+            }));
         if let Some(spare) = spare_frame {
             if let Some(host) = vm.movie_host_mut() {
                 host.recycle_frame_buffer(spare);
@@ -2853,7 +2924,8 @@ impl Engine {
                         state.volume,
                         state.file.clone(),
                         // 后端标签是「哪条解码路径真的在跑」的唯一权威来源。
-                        vm.movie_host_mut().map_or("none", |host| host.backend_label()),
+                        vm.movie_host_mut()
+                            .map_or("none", |host| host.backend_label()),
                     )
                 };
                 // `take_audio` 会推进后端音频队列,必须每 tick 调,哪怕
@@ -2884,10 +2956,7 @@ impl Engine {
                 self.movie_clock = None;
             }
             Some(probe) => {
-                let changed = match (
-                    self.movie_audio_file.as_deref(),
-                    probe.file.as_deref(),
-                ) {
+                let changed = match (self.movie_audio_file.as_deref(), probe.file.as_deref()) {
                     (Some(old), Some(new)) => old != new,
                     (None, None) => false,
                     _ => true,
@@ -3412,6 +3481,8 @@ impl Engine {
         self.last_render = None;
         self.last_capture_ms = 0.0;
         self.last_frame_build_ms = 0.0;
+        self.last_vm_ms = 0.0;
+        self.last_text_ms = 0.0;
         self.last_preload_ms = 0.0;
         self.last_preload_assets = 0;
         self.last_preload_errors = 0;
@@ -3456,6 +3527,7 @@ impl Engine {
         self.capture_bridge = capture_bridge;
         if let Some(bridge) = self.capture_bridge.as_mut() {
             match &self.renderer {
+                #[cfg(feature = "wgpu")]
                 Renderer::Wgpu { renderer, .. } => {
                     bridge.set_source(renderer.snapshot_source());
                     bridge.set_eager(false);
@@ -3501,37 +3573,45 @@ impl Engine {
     ///
     /// 低频路径:逐层全量读回 GPU 纹理并同步等待,只在人工取证时调用。
     pub fn dump_layers(&mut self, dir: &std::path::Path, filter: &str) -> CliResult<usize> {
-        let out_dir = dir.join("layers");
-        std::fs::create_dir_all(&out_dir)
-            .map_err(|e| Failure::runtime(format!("创建 {} 失败: {e}", out_dir.display())))?;
-        let mut failures: Vec<String> = Vec::new();
-        let count = {
-            let Renderer::Wgpu { renderer, .. } = &mut self.renderer else {
-                return Err(Failure::runtime("图层导出只支持 wgpu 后端"));
-            };
-            renderer
-                .dump_layers(filter, |name, surface| {
-                    let safe: String = name
-                        .chars()
-                        .map(|c| match c {
-                            '/' | ':' | '\\' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                            other => other,
-                        })
-                        .collect();
-                    let path = out_dir.join(format!("{safe}.png"));
-                    if let Err(error) = yu_render_core::png::write_png(&path, surface) {
-                        failures.push(format!("{}: {error}", path.display()));
-                    }
-                })
-                .map_err(|d| Failure::runtime(format!("读回图层失败: {d}")))?
-        };
-        if let Some(first) = failures.first() {
-            return Err(Failure::runtime(format!(
-                "{} 个图层写盘失败(首个: {first})",
-                failures.len()
-            )));
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = (dir, filter);
+            return Err(Failure::runtime("图层导出只支持 wgpu 后端"));
         }
-        Ok(count)
+        #[cfg(feature = "wgpu")]
+        {
+            let out_dir = dir.join("layers");
+            std::fs::create_dir_all(&out_dir)
+                .map_err(|e| Failure::runtime(format!("创建 {} 失败: {e}", out_dir.display())))?;
+            let mut failures: Vec<String> = Vec::new();
+            let count = {
+                let Renderer::Wgpu { renderer, .. } = &mut self.renderer else {
+                    return Err(Failure::runtime("图层导出只支持 wgpu 后端"));
+                };
+                renderer
+                    .dump_layers(filter, |name, surface| {
+                        let safe: String = name
+                            .chars()
+                            .map(|c| match c {
+                                '/' | ':' | '\\' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                                other => other,
+                            })
+                            .collect();
+                        let path = out_dir.join(format!("{safe}.png"));
+                        if let Err(error) = yu_render_core::png::write_png(&path, surface) {
+                            failures.push(format!("{}: {error}", path.display()));
+                        }
+                    })
+                    .map_err(|d| Failure::runtime(format!("读回图层失败: {d}")))?
+            };
+            if let Some(first) = failures.first() {
+                return Err(Failure::runtime(format!(
+                    "{} 个图层写盘失败(首个: {first})",
+                    failures.len()
+                )));
+            }
+            Ok(count)
+        }
     }
 
     /// 立绘层的**实际表面尺寸**(`层名 → (宽,高)`),只含已物化的层。
@@ -3540,14 +3620,19 @@ impl Engine {
     /// 1×1(或极小),该层就"闪一下没了",而 `render_ms`/帧报告完全看不出来
     /// —— 它只是个画不出来的 1×1 quad。这里把真实尺寸暴露给宿主做逐帧判异。
     pub fn sprite_surface_sizes(&self) -> Vec<(String, u32, u32)> {
-        let Renderer::Wgpu { renderer, .. } = &self.renderer else {
-            return Vec::new();
-        };
-        renderer
-            .materialized_layer_sizes()
-            .into_iter()
-            .filter(|(name, _, _)| name.contains("SPL"))
-            .collect()
+        #[cfg(feature = "wgpu")]
+        {
+            let Renderer::Wgpu { renderer, .. } = &self.renderer else {
+                return Vec::new();
+            };
+            return renderer
+                .materialized_layer_sizes()
+                .into_iter()
+                .filter(|(name, _, _)| name.contains("SPL"))
+                .collect();
+        }
+        #[cfg(not(feature = "wgpu"))]
+        Vec::new()
     }
 
     /// 全量渲染资源计数(诊断;soft 后端为 `None`)。
@@ -3556,6 +3641,7 @@ impl Engine {
     /// 重采样次数、池占用、合成目标/离屏/快照、显存总量。
     pub fn render_resource_snapshot(&self) -> Option<String> {
         match &self.renderer {
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => Some(renderer.resource_snapshot()),
             Renderer::Soft(_) => None,
         }
@@ -3563,7 +3649,8 @@ impl Engine {
 
     /// 冻结快照的**当前数量**(诊断;soft 后端为 `None`)。
     pub fn snapshot_count(&self) -> Option<usize> {
-        self.gpu_resource_counts().map(|(_, _, snapshots)| snapshots)
+        self.gpu_resource_counts()
+            .map(|(_, _, snapshots)| snapshots)
     }
 
     /// 流式呈现的屏幕纹理身份:`(代际 id, 宽, 高)`。
@@ -3578,6 +3665,7 @@ impl Engine {
     ///
     /// 队列提交顺序保证「上一提交的采样 < 下一提交的写入」,跨提交
     /// 采样安全。
+    #[cfg(feature = "wgpu")]
     pub fn screen_texture(&self) -> Option<(u64, u32, u32, &wgpu::Texture)> {
         match &self.renderer {
             Renderer::Wgpu { renderer, .. } => {
@@ -3588,10 +3676,38 @@ impl Engine {
         }
     }
 
+    /// 用新的 GPU 上下文原地恢复 `WgpuRenderer`(浏览器 `webglcontextrestored` 无感恢复)。
+    ///
+    /// 保留全部 VM/存档/音频/已解码 CPU 纹理与字体状态,重建 GPU 管线与表面,
+    /// 刷新 `SAVE[ID]` 抓帧源并作废 `GfxState` 已烘焙前缀,使下一帧完整重绘当前画面。
+    #[cfg(feature = "wgpu")]
+    pub fn replace_gpu_context(&mut self, ctx: yu_backend_wgpu::GpuContext) -> CliResult<()> {
+        let snapshot_source = match &mut self.renderer {
+            Renderer::Wgpu { renderer, .. } => {
+                renderer
+                    .rebind_context(ctx)
+                    .map_err(|d| Failure::runtime(format!("重建 wgpu 上下文失败: {d}")))?;
+                Some(renderer.snapshot_source())
+            }
+            Renderer::Soft(_) => None,
+        };
+        if let (Some(bridge), Some(source)) = (self.capture_bridge.as_mut(), snapshot_source) {
+            bridge.set_source(source);
+            bridge.set_eager(false);
+        }
+        if let Some(state) = &self.state {
+            state.borrow().invalidate_baked();
+        }
+        self.last_render_out = None;
+        self.last_screen = None;
+        Ok(())
+    }
+
     /// 同步读回当前屏幕纹理到 `last_surface`(流式模式下 `last_surface`
     /// 是上一帧后缓冲;`--shot` 前先刷新,保证末帧精确)。
     pub fn refresh_screen_surface(&mut self) -> CliResult<()> {
         let fresh = match &mut self.renderer {
+            #[cfg(feature = "wgpu")]
             Renderer::Wgpu { renderer, .. } => Some(
                 renderer
                     .read_screen_now()
@@ -3644,12 +3760,17 @@ impl SoundLoader for VfsSoundLoader {
         if !self.source.exists(&key) {
             return Ok(None);
         }
-        self.source.open(&key).map(Some).map_err(|d| {
+        let bytes = self.source.open(&key).map_err(|d| {
             yu_sound::error::recoverable(
                 yu_sound::error::code::FILE_READ,
                 format!("读取声音文件失败: {d}"),
             )
-        })
+        })?;
+        // After the foreground read completes, warm the next couple of archive-order
+        // sound entries (e.g. next dialogue voices in `vo.ypf`) without contending with
+        // the current synchronous read.
+        self.source.prefetch_after(&key, 2);
+        Ok(Some(bytes))
     }
 }
 
@@ -3663,10 +3784,7 @@ impl SoundLoader for VfsSoundLoader {
 /// - 宿主选了别的 family **且显式 `--font-lock`**:尊重宿主(诊断用途);
 /// - 宿主选了别的 family 但没有锁:补丁字体仍优先——载体字只有它能解码,
 ///   `fonts/` 自动注入或旧配置不应把可读文本变成错形。
-fn apply_patch_font(
-    opts: &mut EngineOptions,
-    font: &crate::patch::PatchFont,
-) -> CliResult<()> {
+fn apply_patch_font(opts: &mut EngineOptions, font: &crate::patch::PatchFont) -> CliResult<()> {
     let bytes = font.load()?;
     let family = yu_font::families_from_bytes(&bytes)
         .into_iter()
@@ -3808,7 +3926,7 @@ fn resolve_math3d_scale(opts: &EngineOptions, project: &Project) -> f64 {
     if let Some(scale) = opts.math3d_position_scale {
         return scale;
     }
-    match crate::math3d_scale::detect(project.root()) {
+    match crate::math3d_scale::detect(project) {
         Some((scale, path)) => {
             log::info!(
                 target: "yu-cli::engine",
@@ -3844,7 +3962,11 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         Some(dir) => dir.clone(),
         None => project.root().join("save"),
     };
-    yu_save::ensure_save_root_with(&save_root, &NativeSaveFs::default())
+    let save_fs = opts
+        .save_fs
+        .clone()
+        .unwrap_or_else(|| yu_save::SaveFsHandle::new(NativeSaveFs));
+    yu_save::ensure_save_root_with(&save_root, &*save_fs)
         .map_err(|e| Failure::runtime(format!("创建 save 根 {} 失败: {e}", save_root.display())))?;
     let source = project.open_source()?;
     let aux = project.open_aux()?;
@@ -3924,7 +4046,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         // `@_SAVE_PATH_TYPE`:游戏根 `yssfs.dat` 偏移 0x54(官方 0.495
         // `FUN_00460c80` 读 `<app>\yssfs.dat`,CRT fread 明文,只接受 0..=3)。
         // 文件缺失/全零 ⇒ 0,与官方等价。
-        save_path_type: i64::from(read_save_path_type(project.root(), project.aux_root())),
+        save_path_type: i64::from(read_save_path_type(project)),
         // v555 `PRODUCT[COM=34]`:存档盘剩余字节数(官方 GetDiskFreeSpaceExA)。
         // 只读查询;失败 ⇒ None,PRODUCT 写 0 并挂号。
         disk_free_bytes: yu_host_disk::free_bytes(&save_root),
@@ -4016,9 +4138,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         vm.set_text_layer_probe(Some(Box::new(move |id: &[u8]| {
             // 命令执行期间宿主不应持有 gfx 借出;用 try_borrow 防御,
             // 冲突按“层不可解析”处理(官方错误路径),不 panic。
-            gfx.try_borrow()
-                .ok()
-                .and_then(|g| g.text_layer_surface(id))
+            gfx.try_borrow().ok().and_then(|g| g.text_layer_surface(id))
         })));
     }
     let mut gfx_host = GfxHost::new(state.clone());
@@ -4077,7 +4197,11 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     // 可写 = 默认(2026-10-24 主人令;原版存档已备份 save-backup-20261024/)。
     let save_host = {
         // 可写 = 默认(2026-10-24 主人令;原版存档已备份 save-backup-20261024/)。
-        let save_state = Arc::new(Mutex::new(SaveState::new(save_root.clone(), true)));
+        let save_state = Arc::new(Mutex::new(SaveState::with_fs(
+            save_root.clone(),
+            true,
+            save_fs,
+        )));
         // 存档块压缩层按**引擎代号**选:随包带 `YSSnp.dll` 的构建(0.481 商业包)
         // 写 Google Snappy,否则写 zlib level 1(0.495 SDK 语料形态)。
         // 依据:该 DLL 导出 `YSSnp_Compress`/`YSSnp_Uncompress`,实机存档块
@@ -4086,7 +4210,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
             // 宿主显式指定的层优先于引擎代号信号(`--save-codec`)。
             let codec = opts
                 .save_codec
-                .unwrap_or_else(|| detect_block_codec(project.root()));
+                .unwrap_or_else(|| detect_block_codec(project));
             state.set_block_codec(codec);
             // v555 与 0.495 共用容器 0x1E0,但缩略图描述符是 A=1680/+0x88;
             // 由语义层决定,不在这里比较版本号。
@@ -4102,7 +4226,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
             // 2026-11-15)。写错会导致官方弹 yse 108040「セーブデータの
             // バージョンが異なります」——我们的存档官方读不了。
             // 探测不到 exe 时留空,由盘上 `.sd` / 压缩层默认值兜底。
-            if let Some(version) = detect_save_container_version(project.root()) {
+            if let Some(version) = detect_save_container_version(project) {
                 state.set_container_version(version);
                 // `TASKINFO[SCRIPTPOS]` 线格式与容器版本同源(0.450–0.479(0.13)
                 // = u16 GOSUB 计数,0.480+ = u8):必须与写盘档案一起注入 VM,
@@ -4142,6 +4266,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     })
 }
 
+#[cfg(feature = "wgpu")]
 fn compare_reports(soft: &RenderReport, wgpu: &RenderReport) -> Result<(), Failure> {
     let fields = [
         ("layers", soft.layers as i64, wgpu.layers as i64),
@@ -4200,6 +4325,7 @@ fn average(history: &VecDeque<f64>) -> f64 {
 /// `gpu_backend` 配置键走同一份);CLI 的 `--wgpu-backend/--wgpu-adapter`
 /// 与 Android JSON 都落到 [`EngineOptions::gpu_backend`]/[`EngineOptions::gpu_adapter`],
 /// 这里不再读环境变量。
+#[cfg(feature = "wgpu")]
 fn device_options(opts: &EngineOptions) -> DeviceOptions {
     DeviceOptions {
         backends: opts.gpu_backend.backends(),
@@ -4225,11 +4351,9 @@ fn host_paths(save_root: &std::path::Path, overrides: &HostPathOverrides) -> yu_
 /// 官方 0.495 `FUN_00460c80` 读 `<app>\yssfs.dat`,取偏移 0x54 的 u32 写
 /// `[0x801324]`(只接受 0..=3)。文件缺失、过短或值超域都等价于 0。
 /// 先找工程根,再找辅助根(SDK 形态下 exe 与数据不同目录)。
-fn read_save_path_type(root: &std::path::Path, aux: &std::path::Path) -> u32 {
-    for dir in [root, aux] {
-        if let Ok(bytes) = std::fs::read(dir.join("yssfs.dat")) {
-            return yu_format::yssfs::save_path_type(&bytes);
-        }
+fn read_save_path_type(project: &Project) -> u32 {
+    if let Some(bytes) = project.read_root_file_ci("yssfs.dat") {
+        return yu_format::yssfs::save_path_type(&bytes);
     }
     0
 }
@@ -4239,8 +4363,8 @@ fn read_save_path_type(root: &std::path::Path, aux: &std::path::Path) -> u32 {
 /// `YSSnp.dll` 是引擎自带的压缩层实现(导出 `YSSnp_Compress` /
 /// `YSSnp_Uncompress` / `YSSnp_CompressedLength` / `YSSnp_UncompressedLength`),
 /// 所以它的存在就是「这一代写 Snappy」的直接信号。
-fn detect_block_codec(root: &std::path::Path) -> yu_format::yssd::BlockCodec {
-    if root.join("YSSnp.dll").is_file() {
+fn detect_block_codec(project: &Project) -> yu_format::yssd::BlockCodec {
+    if project.has_root_file_ci("YSSnp.dll") {
         yu_format::yssd::BlockCodec::Snappy
     } else {
         yu_format::yssd::BlockCodec::Zlib
@@ -4262,29 +4386,17 @@ fn detect_block_codec(root: &std::path::Path) -> yu_format::yssd::BlockCodec {
 ///
 /// 安装器/设置器/宿主自身的 exe 不参与:实测 `inst.exe` 也带 YSSD 校验,
 /// 但常量是旧代的 `0x0C0`;若它比游戏本体大或被先扫到,会把存档写坏。
-fn detect_save_container_version(root: &std::path::Path) -> Option<u32> {
+fn detect_save_container_version(project: &Project) -> Option<u32> {
     const MAGIC_CMP: [u8; 6] = [0x81, 0xFA, b'Y', b'S', b'S', b'D'];
     const WINDOW: usize = 96;
     const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
-    let mut exes: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(root)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("exe"))
-                && !crate::patch::is_helper_exe(path)
-        })
-        .filter_map(|path| {
-            let len = path.metadata().ok()?.len();
-            (len > 0 && len <= MAX_EXE_BYTES).then_some((len, path))
-        })
+    let exes: Vec<(u64, std::path::PathBuf)> = project
+        .list_root_exes(MAX_EXE_BYTES)
+        .into_iter()
+        .filter(|(_, path)| !crate::patch::is_helper_exe(path))
         .collect();
-    exes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     for (_, path) in exes {
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Some(bytes) = project.read_listed_file(&path) else {
             continue;
         };
         let mut candidates = Vec::new();
@@ -4363,13 +4475,25 @@ mod save_version_probe_tests {
             Some(0x138)
         );
         // CMP EAX, imm32。
-        assert_eq!(first_version_cmp(&[0x3D, 0xC0, 0x00, 0x00, 0x00]), Some(0x0C0));
+        assert_eq!(
+            first_version_cmp(&[0x3D, 0xC0, 0x00, 0x00, 0x00]),
+            Some(0x0C0)
+        );
         // 0 / 魔数自身不算版本。
-        assert_eq!(first_version_cmp(&[0x81, 0xFA, 0x00, 0x00, 0x00, 0x00]), None);
+        assert_eq!(
+            first_version_cmp(&[0x81, 0xFA, 0x00, 0x00, 0x00, 0x00]),
+            None
+        );
         assert_eq!(
             first_version_cmp(&[0x81, 0xFA, 0x59, 0x53, 0x53, 0x44]),
             None
         );
+    }
+
+    fn detect_in_dir(dir: &std::path::Path) -> Option<u32> {
+        std::fs::create_dir_all(dir.join("ysbin")).ok()?;
+        let project = crate::project::Project::discover(dir, None).ok()?;
+        detect_save_container_version(&project)
     }
 
     #[test]
@@ -4378,7 +4502,7 @@ mod save_version_probe_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("dummy.exe"), b"not a pe").unwrap();
-        assert_eq!(detect_save_container_version(&root), None);
+        assert_eq!(detect_in_dir(&root), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4401,7 +4525,7 @@ mod save_version_probe_tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("inst.exe"), synthetic_exe(0x0C0, 4096)).unwrap();
         std::fs::write(root.join("game.exe"), synthetic_exe(0x138, 2048)).unwrap();
-        assert_eq!(detect_save_container_version(&root), Some(0x138));
+        assert_eq!(detect_in_dir(&root), Some(0x138));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4421,7 +4545,8 @@ mod save_version_probe_tests {
             .into_iter()
             .find(|dir| dir.join("yu-ris.exe").is_file())
             .unwrap_or_else(|| panic!("官方 yu-ris.exe 不可读: {}", sdk.display()));
-        assert_eq!(detect_save_container_version(&dir), Some(0x1E0));
+        let project = crate::project::Project::discover(&dir, None).expect("打开官方 SDK 工程");
+        assert_eq!(detect_save_container_version(&project), Some(0x1E0));
     }
 }
 
@@ -4435,7 +4560,8 @@ fn tests_support_temp_root(tag: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod realtime_clock_tests {
     use super::RealtimeClock;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    use yu_log::clock::Instant;
 
     #[test]
     fn long_gap_advances_full_wall_time() {
@@ -4566,9 +4692,6 @@ mod patch_font_engine_tests {
         // `Auto` 首轮严格,失败后才宽松;`Strict` 保留旧行为。
         assert_eq!(CompatMode::Auto.checksum_policy(), ChecksumPolicy::Strict);
         assert_eq!(CompatMode::Loose.checksum_policy(), ChecksumPolicy::Loose);
-        assert_eq!(
-            CompatMode::Strict.checksum_policy(),
-            ChecksumPolicy::Strict
-        );
+        assert_eq!(CompatMode::Strict.checksum_policy(), ChecksumPolicy::Strict);
     }
 }

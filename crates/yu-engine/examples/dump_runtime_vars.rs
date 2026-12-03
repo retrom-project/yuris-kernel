@@ -111,7 +111,7 @@ fn main() {
     for (r, slot) in vm.store().iter() {
         if slots.is_empty() || slots.contains(&r.id) {
             let vals: Vec<String> = slot
-                .data
+                .to_values()
                 .iter()
                 .take(16)
                 .map(|v| match v {
@@ -123,7 +123,7 @@ fn main() {
             // 前 16 项不足以看清稀疏数组(布局表常写 [13]/[14]);再列
             // 前 32 个非零项的下标+值。
             let nonzero: Vec<String> = slot
-                .data
+                .to_values()
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| match v {
@@ -144,7 +144,7 @@ fn main() {
                 r.id,
                 slot.ty.as_str(),
                 slot.dims,
-                slot.data.len(),
+                slot.len(),
                 vals.join(", "),
                 nonzero.join(", ")
             );

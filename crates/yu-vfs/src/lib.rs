@@ -25,9 +25,7 @@ pub use encoding::{detect as detect_encoding, Decision as EncodingDecision, Text
 pub use key::{normalize_component, split_components, LookupKey};
 pub use mem::{MemSource, SharedMem};
 pub use mount::Mount;
-pub use ypf::{
-    ChecksumPolicy, YpfDialect, YpfEntryInfo, YpfHeader, YpfParseStats, YpfSource,
-};
+pub use ypf::{ChecksumPolicy, ReadSeek, YpfDialect, YpfEntryInfo, YpfHeader, YpfParseStats, YpfSource};
 
 use std::collections::{BTreeMap, BTreeSet};
 use yu_log::{code, Boundary, Diag};
@@ -75,6 +73,33 @@ pub trait DataSource: Send {
         bytes.truncate(max);
         Ok(bytes)
     }
+
+    /// Read a bounded byte range `[offset, offset + len)` from an entry.
+    ///
+    /// Default falls back to `open()` + slice; remote/disk/uncompressed-pack sources
+    /// override this to avoid transferring multi-MB containers (such as `.ymv` movies)
+    /// when only a single frame or header table is needed.
+    fn open_range(&self, path: &LookupKey, offset: u64, len: usize) -> Result<Vec<u8>, Diag> {
+        let bytes = self.open(path)?;
+        let start = usize::try_from(offset).unwrap_or(bytes.len()).min(bytes.len());
+        let end = start.saturating_add(len).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
+    /// Exact byte length of an entry when cheaply known (enables indexed range streaming).
+    fn file_len(&self, _path: &LookupKey) -> Option<u64> {
+        None
+    }
+
+    /// Advisory hint that the caller is about to read these keys in sequence.
+    /// Networked/remote sources can issue concurrent range prefetches so subsequent
+    /// reads hit warm caches instead of serializing round trips.
+    fn prefetch_keys(&self, _keys: &[LookupKey]) {}
+
+    /// Advisory hint that sequential archive entries immediately following `path`
+    /// (up to `count` entries) are likely to be read soon (e.g. dialogue voice lines
+    /// or adjacent sprite variations inside a `.ypf` pack).
+    fn prefetch_after(&self, _path: &LookupKey, _count: usize) {}
 
     /// 按归一键判断存在性。
     fn exists(&self, path: &LookupKey) -> bool;

@@ -702,6 +702,9 @@ pub struct YpfParseStats {
     pub compressed_entries: usize,
 }
 
+/// Seekable byte reader accepted by [`YpfSource::open_reader`].
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
 /// 存储负载校验策略(引擎「兼容模式」在 VFS 层的落点)。
 ///
 /// 第三方补丁包(如翻译补丁)常见做法是只替换负载、不重算索引里的
@@ -739,7 +742,8 @@ pub struct YpfSource {
     /// 精确比较 ⇒ 该层空、logo 中间缺一块。
     lookup_ci: HashMap<Vec<u8>, Option<usize>>,
     tree: DirTree,
-    file: Mutex<File>,
+    file: Mutex<Box<dyn ReadSeek>>,
+    prefetch_ranges: Option<PrefetchRangesHook>,
     warnings: Vec<Diag>,
     /// 负载校验策略(见 [`ChecksumPolicy`])。
     checksum_policy: ChecksumPolicy,
@@ -747,6 +751,9 @@ pub struct YpfSource {
     /// 补丁包(常见数百条)把启动日志刷满。
     loose_warned: AtomicBool,
 }
+
+/// Optional advisory byte-range prefetch hook for remote/browser YPF hosts.
+pub type PrefetchRangesHook = Box<dyn Fn(&[(u64, usize)]) + Send + Sync>;
 
 impl YpfSource {
     /// 打开并解析一个封包(只读索引;数据在 `open` 时按偏移随机读)。
@@ -764,8 +771,30 @@ impl YpfSource {
         checksum_policy: ChecksumPolicy,
     ) -> Result<Self, Diag> {
         let path = path.as_ref().to_path_buf();
-        let mut file = File::open(&path).map_err(|e| io_error(&path, e))?;
+        let file = File::open(&path).map_err(|e| io_error(&path, e))?;
         let total_len = file.metadata().map_err(|e| io_error(&path, e))?.len();
+        Self::open_reader_with_policy(path, Box::new(file), total_len, codec, checksum_policy)
+    }
+
+    /// 打开并解析一个基于随机读取器的封包(只读索引;数据按偏移按需读取)。
+    pub fn open_reader(
+        path: impl AsRef<Path>,
+        file: Box<dyn ReadSeek>,
+        total_len: u64,
+        codec: Codec,
+    ) -> Result<Self, Diag> {
+        Self::open_reader_with_policy(path, file, total_len, codec, ChecksumPolicy::Strict)
+    }
+
+    /// Open a random-access archive using the same explicit policy as native files.
+    pub fn open_reader_with_policy(
+        path: impl AsRef<Path>,
+        mut file: Box<dyn ReadSeek>,
+        total_len: u64,
+        codec: Codec,
+        checksum_policy: ChecksumPolicy,
+    ) -> Result<Self, Diag> {
+        let path = path.as_ref().to_path_buf();
 
         let mut magic = [0u8; 4];
         file.read_exact(&mut magic).map_err(|e| {
@@ -778,7 +807,7 @@ impl YpfSource {
         } else if magic[..2] == *b"MZ" {
             // GARbro 相容路径:EXE 内嵌 YPF = `YSER` 头 + `+0x04 header_size`
             // 之后紧跟 `YPF\0`。只接受两层魔数都成立的候选。
-            find_embedded_ypf(&mut file, total_len, &path)?.ok_or_else(|| {
+            find_embedded_ypf(file.as_mut(), total_len, &path)?.ok_or_else(|| {
                 Diag::fatal(code::vfs::YPF_BAD_MAGIC, Boundary::Data)
                     .at_data(path_bytes(&path), 0)
                     .with_detail("MZ executable has no YSER/header_size/YPF\\0 embedded pack")
@@ -918,10 +947,17 @@ impl YpfSource {
             lookup_ci,
             tree,
             file: Mutex::new(file),
+            prefetch_ranges: None,
             warnings,
             checksum_policy,
             loose_warned: AtomicBool::new(false),
         })
+    }
+
+    /// Install an optional advisory range-prefetch hook (used by remote/browser hosts
+    /// to warm multiple pack entry byte ranges concurrently before sequential reads).
+    pub fn set_prefetch_ranges(&mut self, hook: PrefetchRangesHook) {
+        self.prefetch_ranges = Some(hook);
     }
 
     pub fn header(&self) -> &YpfHeader {
@@ -1099,7 +1135,41 @@ impl DataSource for YpfSource {
             return Err(missing(path, self.source_name()));
         };
         let entry = &self.entries[idx];
-        if entry.compressed || max >= entry.compressed_size as usize {
+        if max == 0 {
+            return Ok(Vec::new());
+        }
+        if entry.compressed {
+            let want = max.min(entry.uncompressed_size as usize);
+            let comp_len = entry.compressed_size as usize;
+            let chunk_len = comp_len.min(want.saturating_mul(2).max(4096));
+            if want > 0 && chunk_len > 0 && chunk_len < comp_len {
+                let mut compressed = vec![0u8; chunk_len];
+                let read_ok = self.file.lock().ok().and_then(|mut file| {
+                    file.seek(SeekFrom::Start(self.base_offset + entry.data_offset))
+                        .ok()?;
+                    file.read_exact(&mut compressed).ok()?;
+                    Some(())
+                });
+                if read_ok.is_some() {
+                    let mut dec = ZlibDecoder::new(compressed.as_slice());
+                    let mut out = vec![0u8; want];
+                    let mut filled = 0usize;
+                    while filled < want {
+                        match dec.read(&mut out[filled..]) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => filled += n,
+                        }
+                    }
+                    if filled == want {
+                        return Ok(out);
+                    }
+                }
+            }
+            let mut bytes = self.open(path)?;
+            bytes.truncate(max);
+            return Ok(bytes);
+        }
+        if max >= entry.compressed_size as usize {
             let mut bytes = self.open(path)?;
             bytes.truncate(max);
             return Ok(bytes);
@@ -1129,6 +1199,110 @@ impl DataSource for YpfSource {
                 ))
         })?;
         Ok(raw)
+    }
+
+    fn open_range(&self, path: &LookupKey, offset: u64, len: usize) -> Result<Vec<u8>, Diag> {
+        let Some(idx) = self.entry_index(path) else {
+            return Err(missing(path, self.source_name()));
+        };
+        let entry = &self.entries[idx];
+        if entry.compressed {
+            let bytes = self.open(path)?;
+            let start = usize::try_from(offset)
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            let end = start.saturating_add(len).min(bytes.len());
+            return Ok(bytes[start..end].to_vec());
+        }
+        if entry.compressed_size != entry.uncompressed_size {
+            return Err(Diag::fatal(code::vfs::YPF_BAD_ENTRY, Boundary::Data)
+                .at_data(path.as_bytes().to_vec(), entry.data_offset)
+                .with_detail(format!(
+                    "stored entry has compressedSize {} != uncompressedSize {}",
+                    entry.compressed_size, entry.uncompressed_size
+                )));
+        }
+        let total = u64::from(entry.uncompressed_size);
+        if offset >= total || len == 0 {
+            return Ok(Vec::new());
+        }
+        let want = (total - offset).min(len as u64) as usize;
+        let mut file = self.file.lock().map_err(|_| {
+            Diag::fatal(code::vfs::IO, Boundary::Data)
+                .at_data(entry.name.clone(), entry.data_offset)
+                .with_detail("ypf file mutex poisoned")
+        })?;
+        file.seek(SeekFrom::Start(
+            self.base_offset + entry.data_offset + offset,
+        ))
+        .map_err(|e| io_error(&self.path, e))?;
+        let mut raw = vec![0u8; want];
+        file.read_exact(&mut raw).map_err(|e| {
+            Diag::fatal(code::vfs::YPF_BAD_ENTRY, Boundary::Data)
+                .at_data(entry.name.clone(), entry.data_offset + offset)
+                .with_detail(format!(
+                    "payload range read failed ({want} bytes at +{offset:#x}): {e}"
+                ))
+        })?;
+        Ok(raw)
+    }
+
+    fn file_len(&self, path: &LookupKey) -> Option<u64> {
+        let idx = self.entry_index(path)?;
+        let entry = &self.entries[idx];
+        // Only advertise direct range-readable length for uncompressed stored entries.
+        (!entry.compressed && entry.compressed_size == entry.uncompressed_size)
+            .then_some(u64::from(entry.uncompressed_size))
+    }
+
+    fn prefetch_keys(&self, keys: &[LookupKey]) {
+        let Some(hook) = self.prefetch_ranges.as_ref() else {
+            return;
+        };
+        let mut ranges = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(idx) = self.entry_index(key) {
+                let entry = &self.entries[idx];
+                if entry.compressed_size > 0 {
+                    ranges.push((
+                        self.base_offset + entry.data_offset,
+                        entry.compressed_size as usize,
+                    ));
+                }
+            }
+        }
+        if !ranges.is_empty() {
+            hook(&ranges);
+        }
+    }
+
+    fn prefetch_after(&self, path: &LookupKey, count: usize) {
+        const MAX_PREFETCH_BYTES: usize = 2 * 1024 * 1024;
+        if count == 0 {
+            return;
+        }
+        let Some(hook) = self.prefetch_ranges.as_ref() else {
+            return;
+        };
+        let Some(idx) = self.entry_index(path) else {
+            return;
+        };
+        let mut ranges = Vec::with_capacity(count);
+        let mut budget = 0usize;
+        for entry in self.entries.iter().skip(idx + 1).take(count) {
+            let len = entry.compressed_size as usize;
+            if len == 0 {
+                continue;
+            }
+            if !ranges.is_empty() && budget.saturating_add(len) > MAX_PREFETCH_BYTES {
+                break;
+            }
+            ranges.push((self.base_offset + entry.data_offset, len));
+            budget = budget.saturating_add(len);
+        }
+        if !ranges.is_empty() {
+            hook(&ranges);
+        }
     }
 
     fn open(&self, path: &LookupKey) -> Result<Vec<u8>, Diag> {
@@ -1800,7 +1974,11 @@ fn wz_unscramble(raw: &[u8]) -> Option<Vec<u8>> {
 /// 协议(GARbro `ArcYPF.FindYser`):`YSER` 后 `+0x04` 是 header_size,
 /// `YSER + header_size` 处紧跟 `YPF\0`。分块扫描,避免整读大 EXE;
 /// 只有两层魔数都成立才返回偏移。
-fn find_embedded_ypf(file: &mut File, file_len: u64, path: &Path) -> Result<Option<u64>, Diag> {
+fn find_embedded_ypf(
+    file: &mut dyn ReadSeek,
+    file_len: u64,
+    path: &Path,
+) -> Result<Option<u64>, Diag> {
     const CHUNK: usize = 1 << 20;
     let mut buf = vec![0u8; CHUNK + 8];
     let mut pos = 0u64;
@@ -2254,5 +2432,169 @@ mod tests {
         let candidate = parse_index(&block, 99_999, 0x30, 0x30, MODERN);
         assert!(candidate.reject.is_some());
         assert!(candidate.entries.len() <= 1, "不得按 entryCount 预分配");
+    }
+
+    /// Compressed YPF `open_prefix` streams only a small compressed chunk via `ZlibDecoder`
+    /// instead of reading and inflating the whole multi-MB entry.
+    #[test]
+    fn compressed_ypf_open_prefix_avoids_full_read_and_matches_open() {
+        use std::io::{Cursor, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingReader {
+            inner: Cursor<Vec<u8>>,
+            bytes_read: Arc<AtomicUsize>,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.bytes_read.fetch_add(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+        impl Seek for CountingReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        // Build a 128 KB pseudo-random payload (incompressible enough that compressed size >> 4 KB)
+        // with a recognizable 24-byte PNG-like header.
+        let mut raw = vec![0u8; 128 * 1024];
+        raw[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut s = 0x1234_5678u32;
+        for b in &mut raw[8..] {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (s >> 24) as u8;
+        }
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&raw).unwrap();
+        let compressed = enc.finish().unwrap();
+        assert!(compressed.len() > 32 * 1024);
+
+        let name = b"cg\\big.png";
+        let inv_name: Vec<u8> = name.iter().map(|b| !b).collect();
+        let len_enc = 0xFFu8.wrapping_sub(
+            NAME_LEN_TABLE_00
+                .iter()
+                .position(|&v| v as usize == name.len())
+                .unwrap() as u8,
+        );
+        let entry_len = 5 + name.len() + ENTRY_META_LEN;
+        let data_start = HEADER_LEN + entry_len;
+        let mut pack = Vec::new();
+        pack.extend_from_slice(&YPF_MAGIC);
+        pack.extend_from_slice(&495u32.to_le_bytes());
+        pack.extend_from_slice(&1u32.to_le_bytes());
+        pack.extend_from_slice(&(data_start as u32).to_le_bytes());
+        pack.extend_from_slice(&[0u8; 16]);
+        // Meta22 index entry
+        pack.extend_from_slice(&murmur2(name, 0).to_le_bytes());
+        pack.push(len_enc);
+        pack.extend_from_slice(&inv_name);
+        pack.push(2); // fileType = png
+        pack.push(1); // isCompressed = 1
+        pack.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        pack.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        pack.extend_from_slice(&(data_start as u64).to_le_bytes());
+        pack.extend_from_slice(&murmur2(&compressed, 0).to_le_bytes());
+        pack.extend_from_slice(&compressed);
+        let total_len = pack.len() as u64;
+
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let reader = CountingReader {
+            inner: Cursor::new(pack),
+            bytes_read: Arc::clone(&bytes_read),
+        };
+        let source =
+            YpfSource::open_reader("test.ypf", Box::new(reader), total_len, Codec::Cp932).unwrap();
+        bytes_read.store(0, Ordering::Relaxed);
+
+        let key = LookupKey::new(b"cg/big.png", Codec::Cp932).unwrap();
+        let prefix = source.open_prefix(&key, 64).unwrap();
+        let read_for_prefix = bytes_read.load(Ordering::Relaxed);
+        assert_eq!(
+            prefix,
+            &raw[..64],
+            "prefix must match raw uncompressed header"
+        );
+        assert!(
+            read_for_prefix <= 8192,
+            "compressed open_prefix read {read_for_prefix} bytes (expected <= 8192, not full {} bytes)",
+            compressed.len()
+        );
+        assert_eq!(source.open(&key).unwrap(), raw);
+        assert_eq!(source.open_range(&key, 10, 32).unwrap(), &raw[10..42]);
+    }
+
+    #[test]
+    fn ypf_prefetch_after_emits_following_entries_within_budget() {
+        use std::io::Cursor;
+        use std::sync::{Arc, Mutex};
+
+        let entries_spec: &[(&[u8], usize)] = &[
+            (b"vo/line01.ogg", 128),
+            (b"vo/line02.ogg", 256),
+            (b"vo/line03.ogg", 512),
+            (b"vo/line04.ogg", 1024),
+        ];
+        let mut entry_table = Vec::new();
+        let mut payloads = Vec::new();
+        let entry_total: usize = entries_spec
+            .iter()
+            .map(|(n, _)| 5 + n.len() + ENTRY_META_LEN)
+            .sum();
+        let data_start = HEADER_LEN + entry_total;
+        let mut cur_off = data_start as u64;
+        let mut expected_ranges = Vec::new();
+        for &(name, len) in entries_spec {
+            let inv_name: Vec<u8> = name.iter().map(|&b| !b).collect();
+            let len_enc = 0xFFu8.wrapping_sub(
+                NAME_LEN_TABLE_00
+                    .iter()
+                    .position(|&v| v as usize == name.len())
+                    .unwrap() as u8,
+            );
+            let payload = vec![0x42u8; len];
+            entry_table.extend_from_slice(&murmur2(name, 0).to_le_bytes());
+            entry_table.push(len_enc);
+            entry_table.extend_from_slice(&inv_name);
+            entry_table.push(4); // ogg
+            entry_table.push(0); // stored
+            entry_table.extend_from_slice(&(len as u32).to_le_bytes());
+            entry_table.extend_from_slice(&(len as u32).to_le_bytes());
+            entry_table.extend_from_slice(&cur_off.to_le_bytes());
+            entry_table.extend_from_slice(&murmur2(&payload, 0).to_le_bytes());
+            expected_ranges.push((cur_off, len));
+            payloads.extend_from_slice(&payload);
+            cur_off += len as u64;
+        }
+        let mut pack = Vec::new();
+        pack.extend_from_slice(&YPF_MAGIC);
+        pack.extend_from_slice(&495u32.to_le_bytes());
+        pack.extend_from_slice(&(entries_spec.len() as u32).to_le_bytes());
+        pack.extend_from_slice(&(data_start as u32).to_le_bytes());
+        pack.extend_from_slice(&[0u8; 16]);
+        pack.extend_from_slice(&entry_table);
+        pack.extend_from_slice(&payloads);
+        let total_len = pack.len() as u64;
+
+        let mut source = YpfSource::open_reader(
+            "vo.ypf",
+            Box::new(Cursor::new(pack)),
+            total_len,
+            Codec::Cp932,
+        )
+        .unwrap();
+        let seen: Arc<Mutex<Vec<(u64, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        source.set_prefetch_ranges(Box::new(move |ranges| {
+            seen_hook.lock().unwrap().extend_from_slice(ranges);
+        }));
+
+        let k1 = LookupKey::new(b"vo/line01.ogg", Codec::Cp932).unwrap();
+        source.prefetch_after(&k1, 2);
+        assert_eq!(*seen.lock().unwrap(), expected_ranges[1..3]);
     }
 }

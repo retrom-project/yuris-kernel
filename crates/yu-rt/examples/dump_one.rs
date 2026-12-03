@@ -20,7 +20,7 @@ fn main() {
     vm.tick_at(0, &InputTimeline::new());
     if let Some(slot) = vm.store().slot(VarRef::new(VarSpace::Dollar, id)) {
         println!("dims={:?}", slot.dims);
-        for (i, v) in slot.data.iter().enumerate() {
+        for (i, v) in slot.to_values().iter().enumerate() {
             println!("  [{i}] = {}", v.to_event_repr());
         }
     } else {

@@ -18,7 +18,7 @@ fn main() {
             continue;
         }
         let nz: Vec<String> = slot
-            .data
+            .to_values()
             .iter()
             .enumerate()
             .filter_map(|(i, v)| match v {
@@ -34,7 +34,7 @@ fn main() {
                 "{} dims={:?} n={} {:?}",
                 r.display(),
                 slot.dims,
-                slot.data.len(),
+                slot.len(),
                 nz
             );
         }

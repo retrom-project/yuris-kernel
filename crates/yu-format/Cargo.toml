@@ -6,6 +6,9 @@ license.workspace = true
 
 [dependencies]
 yu-log = { path = "../yu-log" }
+flate2 = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # YSSD 存档压缩层(任务书 P4 M-A):写路径必须逐字节复现官方
 # `compress2(level=1)`。flate2 `zlib` 后端(C zlib;flate2 的
 # deflateInit2 参数 = memLevel 8/默认策略/15 位窗,与 compress2 同参),

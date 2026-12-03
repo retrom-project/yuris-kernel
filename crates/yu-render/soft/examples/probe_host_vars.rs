@@ -72,14 +72,14 @@ fn main() {
                 continue;
             }
             let mut shown = Vec::new();
-            for (i, v) in slot.data.iter().enumerate() {
+            for (i, v) in slot.to_values().iter().enumerate() {
                 let s = match v {
                     Value::Int(x) => format!("{x}"),
                     Value::Float(x) => format!("{x}"),
                     Value::Str(b) => format!("{:?}", cp932(b)),
                 };
                 let default = matches!(v, Value::Int(0)) || matches!(v, Value::Float(x) if *x == 0.0);
-                if default && slot.data.len() > 12 {
+                if default && slot.len() > 12 {
                     continue;
                 }
                 shown.push(format!("[{i}]={s}"));
@@ -89,7 +89,7 @@ fn main() {
                 r.space.prefix() as char,
                 r.id,
                 slot.ty,
-                slot.data.len(),
+                slot.len(),
                 if shown.is_empty() { "(all zero)".to_string() } else { shown.join(" ") }
             );
         }

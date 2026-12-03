@@ -23,6 +23,52 @@ use yu_log::Diag;
 use yu_rt::event::CapturedImage;
 use yu_vfs::SharedMem;
 
+#[derive(Clone)]
+enum MirrorPixels {
+    Surface(Arc<Surface>),
+    Texture(Rc<Texture>),
+}
+
+impl MirrorPixels {
+    fn width(&self) -> u32 {
+        match self {
+            MirrorPixels::Surface(s) => s.width,
+            MirrorPixels::Texture(t) => t.width,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            MirrorPixels::Surface(s) => s.height,
+            MirrorPixels::Texture(t) => t.height,
+        }
+    }
+
+    fn rgba(&self) -> &[u8] {
+        match self {
+            MirrorPixels::Surface(s) => &s.rgba,
+            MirrorPixels::Texture(t) => &t.rgba,
+        }
+    }
+
+    fn to_surface(&self) -> Surface {
+        Surface {
+            width: self.width(),
+            height: self.height(),
+            rgba: self.rgba().to_vec(),
+        }
+    }
+
+    #[cfg(test)]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (MirrorPixels::Surface(a), MirrorPixels::Surface(b)) => Arc::ptr_eq(a, b),
+            (MirrorPixels::Texture(a), MirrorPixels::Texture(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
 /// 抓帧器:快照像素缓存 + 运行时合成资产叠层。
 pub struct GfxCapture {
     /// 资产解码 + 按需回放(官方 `SAVE[ID]` 在命令时刻读层表面;同 tick
@@ -34,8 +80,8 @@ pub struct GfxCapture {
     overlay: SharedMem,
     /// eager(soft)路径已镜像过的快照(渲染后去重)。
     seen: BTreeSet<CopyId>,
-    /// 快照像素(**按需**读回/软后端直接借用;不是每帧镜像)。
-    pixels: BTreeMap<CopyId, Rc<Texture>>,
+    /// 快照像素(**按需**读回/软后端零拷贝共享;不是每帧深拷贝)。
+    pixels: BTreeMap<CopyId, MirrorPixels>,
     /// 抓帧时仍缺像素的快照(下一帧渲染后由宿主补齐)。
     wanted: BTreeSet<CopyId>,
     /// `SAVE[ID]` 命令时刻的按需快照读回端口(wgpu;soft 走 CPU 镜像)。
@@ -137,12 +183,18 @@ impl GfxCapture {
         self.wanted.remove(&id);
         self.pixels.insert(
             id,
-            Rc::new(Texture {
+            MirrorPixels::Texture(Rc::new(Texture {
                 width,
                 height,
                 rgba,
-            }),
+            })),
         );
+    }
+
+    /// Zero-copy mirror registration for shared soft-renderer snapshot surfaces.
+    pub fn insert_mirror_surface(&mut self, id: CopyId, surface: Arc<Surface>) {
+        self.wanted.remove(&id);
+        self.pixels.insert(id, MirrorPixels::Surface(surface));
     }
 }
 
@@ -165,7 +217,7 @@ impl GfxCapture {
     /// 沿层复制链找到根;根是主组拷贝时,命令时刻还没有 GPU 像素可用
     /// (复制要到帧末才执行),整帧软回放又太慢(debug 1.5s,会吃掉同一帧
     /// 开始的淡入/淡出)。上一帧屏幕是玩家此刻看到的画面,缩略图语义足够。
-    fn screen_frame_for(&self, id: CopyId, state: &GfxState) -> Option<Rc<Texture>> {
+    fn screen_frame_for(&self, id: CopyId, state: &GfxState) -> Option<MirrorPixels> {
         let mut current = id;
         for _ in 0..8 {
             let copy =
@@ -176,11 +228,7 @@ impl GfxCapture {
                 // 屏幕源是类型化的 `:/W0/`：上一帧呈现面即可（抓帧回退）。
                 CopySource::Screen(_) => {
                     let screen = self.last_screen.as_ref()?;
-                    return Some(Rc::new(Texture {
-                        width: screen.width,
-                        height: screen.height,
-                        rgba: screen.rgba.clone(),
-                    }));
+                    return Some(MirrorPixels::Surface(Arc::clone(screen)));
                 }
                 CopySource::Layer(_) => {
                     current = match copy.source_texture.as_ref()? {
@@ -195,17 +243,13 @@ impl GfxCapture {
     }
 
     /// 取快照像素:先查镜像;wgpu 端口存在时按需读上一帧快照并缓存。
-    fn snapshot_pixels(&mut self, id: CopyId) -> Option<Rc<Texture>> {
+    fn snapshot_pixels(&mut self, id: CopyId) -> Option<MirrorPixels> {
         if let Some(mirror) = self.pixels.get(&id) {
-            return Some(Rc::clone(mirror));
+            return Some(mirror.clone());
         }
         let surface = self.source.as_mut()?.read(id)?;
-        let mirror = Rc::new(Texture {
-            width: surface.width,
-            height: surface.height,
-            rgba: surface.rgba,
-        });
-        self.pixels.insert(id, Rc::clone(&mirror));
+        let mirror = MirrorPixels::Surface(Arc::new(surface));
+        self.pixels.insert(id, mirror.clone());
         Some(mirror)
     }
 
@@ -214,11 +258,11 @@ impl GfxCapture {
     /// 存档链 `SLTEMP2 = COPY2(SLTEMP)` 的源快照在打开存档界面时已冻结,
     /// 这里只做一次裁剪;组/后缓冲源(`source_texture == None`)或带文本的
     /// 拷贝返回 `None`,交给 [`Self::replay_snapshot`] 兜底。
-    fn chain_snapshot(&mut self, id: CopyId, state: &GfxState) -> Option<Rc<Texture>> {
+    fn chain_snapshot(&mut self, id: CopyId, state: &GfxState) -> Option<MirrorPixels> {
         const MAX_DEPTH: usize = 8;
         let mut chain: Vec<&yu_gfx::CopyOp> = Vec::new();
         let mut current = id;
-        let mut base: Option<Rc<Texture>> = None;
+        let mut base: Option<MirrorPixels> = None;
         for _ in 0..MAX_DEPTH {
             let copy =
                 state.copies().iter().rev().find(|copy| {
@@ -246,21 +290,23 @@ impl GfxCapture {
                     current = *prev;
                 }
                 TextureRef::Asset(key) => {
-                    base = Some(self.soft.textures_mut().resolve_shared(key).ok()?);
+                    base = Some(MirrorPixels::Texture(
+                        self.soft.textures_mut().resolve_shared(key).ok()?,
+                    ));
                     break;
                 }
                 TextureRef::Movie { asset, frame } => {
                     // 影片帧与资产同型:走同一像素缓存(DIV-GFX-073)。
-                    base = Some(
+                    base = Some(MirrorPixels::Texture(
                         self.soft
                             .textures_mut()
                             .resolve_movie_shared(asset, *frame)
                             .ok()?,
-                    );
+                    ));
                     break;
                 }
                 TextureRef::SolidBlack1x1 => {
-                    base = Some(Rc::new(Texture::solid_black_1x1()));
+                    base = Some(MirrorPixels::Texture(Rc::new(Texture::solid_black_1x1())));
                     break;
                 }
                 TextureRef::None | TextureRef::Offscreen(_) => return None,
@@ -268,19 +314,30 @@ impl GfxCapture {
         }
         let mut base = base?;
         for copy in chain.into_iter().rev() {
-            let (x0, y0, x1, y1) = copy.region.resolve(base.width, base.height);
+            let (bw, bh) = (base.width(), base.height());
+            let (x0, y0, x1, y1) = copy.region.resolve(bw, bh);
             let cx0 = x0.max(0);
             let cy0 = y0.max(0);
-            let cx1 = x1.min(i64::from(base.width) - 1);
-            let cy1 = y1.min(i64::from(base.height) - 1);
+            let cx1 = x1.min(i64::from(bw) - 1);
+            let cy1 = y1.min(i64::from(bh) - 1);
             let width = (cx1 - cx0 + 1).max(0) as u32;
             let height = (cy1 - cy0 + 1).max(0) as u32;
-            if width == 0 || height == 0 || width > base.width || height > base.height {
+            if width == 0 || height == 0 || width > bw || height > bh {
                 return None;
             }
-            base = Rc::new(crop_texture(&base, cx0 as u32, cy0 as u32, width, height));
+            if cx0 == 0 && cy0 == 0 && width == bw && height == bh {
+                continue;
+            }
+            base = MirrorPixels::Texture(Rc::new(crop_rgba(
+                bw,
+                base.rgba(),
+                cx0 as u32,
+                cy0 as u32,
+                width,
+                height,
+            )));
         }
-        self.pixels.insert(id, Rc::clone(&base));
+        self.pixels.insert(id, base.clone());
         Some(base)
     }
 
@@ -290,11 +347,11 @@ impl GfxCapture {
     /// `COPY2→SAVE[ID]` 能读到像素(`es_saveload` pc313/pc319);
     /// 主渲染器的快照要到帧末才存在,这里用与主后端同口径的 soft
     /// 参考实现回放到命令时刻,低频(仅缺镜像的 SAVE)。
-    fn replay_snapshot(&mut self, id: CopyId, state: &GfxState) -> Option<Rc<Texture>> {
+    fn replay_snapshot(&mut self, id: CopyId, state: &GfxState) -> Option<MirrorPixels> {
         let frame = state.frame();
         self.soft.set_last_screen(self.last_screen.clone());
         self.soft.render_frame(&frame);
-        let Some(surface) = self.soft.snapshot_surface(id) else {
+        let Some(surface) = self.soft.snapshot_surface_arc(id) else {
             log::warn!(
                 target: "yu-engine",
                 "[caption] soft replay did not materialize snapshot {}",
@@ -302,12 +359,8 @@ impl GfxCapture {
             );
             return None;
         };
-        let mirror = Rc::new(Texture {
-            width: surface.width,
-            height: surface.height,
-            rgba: surface.rgba.clone(),
-        });
-        self.pixels.insert(id, Rc::clone(&mirror));
+        let mirror = MirrorPixels::Surface(surface);
+        self.pixels.insert(id, mirror.clone());
         self.snapshot_replays += 1;
         Some(mirror)
     }
@@ -357,11 +410,7 @@ impl LayerCapture for GfxCapture {
                         copy_id.0
                     );
                 }
-                mirror.map(|mirror| Surface {
-                    width: mirror.width,
-                    height: mirror.height,
-                    rgba: mirror.rgba.clone(),
-                })
+                mirror.map(|mirror| mirror.to_surface())
             }
             TextureRef::Asset(key) => {
                 self.soft
@@ -531,21 +580,21 @@ impl LayerCapture for SharedCapture {
     }
 }
 
-/// 从源纹理取闭区间矩形(COPY 区域),输出落点恒为 (0,0)。
-fn crop_texture(src: &Texture, x: u32, y: u32, width: u32, height: u32) -> Texture {
-    if x == 0 && y == 0 && width == src.width && height == src.height {
-        return Texture {
-            width,
-            height,
-            rgba: src.rgba.clone(),
-        };
-    }
-    let stride = src.width as usize * 4;
+/// 从源像素缓冲区取闭区间矩形(COPY 区域),输出落点恒为 (0,0)。
+fn crop_rgba(
+    src_width: u32,
+    src_rgba: &[u8],
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Texture {
+    let stride = src_width as usize * 4;
     let row = width as usize * 4;
     let mut rgba = Vec::with_capacity(row * height as usize);
     for row_index in 0..height {
         let start = (y + row_index) as usize * stride + x as usize * 4;
-        rgba.extend_from_slice(&src.rgba[start..start + row]);
+        rgba.extend_from_slice(&src_rgba[start..start + row]);
     }
     Texture {
         width,
@@ -635,12 +684,12 @@ mod tests {
         capture.set_eager(false);
 
         let first = capture.snapshot_pixels(CopyId(7)).expect("source read");
-        assert_eq!((first.width, first.height), (2, 2));
-        assert_eq!(first.rgba, Surface::new(2, 2, [1, 2, 3, 255]).rgba);
+        assert_eq!((first.width(), first.height()), (2, 2));
+        assert_eq!(first.rgba(), Surface::new(2, 2, [1, 2, 3, 255]).rgba.as_slice());
         assert_eq!(*calls.borrow(), 1, "首次按需读取");
 
         let second = capture.snapshot_pixels(CopyId(7)).expect("cached");
-        assert_eq!(Rc::ptr_eq(&first, &second), true);
+        assert!(first.ptr_eq(&second));
         assert_eq!(*calls.borrow(), 1, "第二次必须命中缓存");
 
         assert!(capture.snapshot_pixels(CopyId(8)).is_none());

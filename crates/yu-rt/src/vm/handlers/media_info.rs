@@ -357,12 +357,11 @@ impl Vm {
         candidates.push(with_ext);
         let mut found = None;
         'probe: for path in candidates {
-            let Some(bytes) = self.open_asset(&path) else {
+            let Some(bytes) = self.open_asset_prefix(&path, yu_format::ymv::HEADER_BYTES) else {
                 continue;
             };
-            match yu_format::ymv::Ymv::parse(&bytes, &path) {
-                Ok(ymv) => {
-                    let info = ymv.info();
+            match yu_format::ymv::Ymv::parse_header(&bytes, &path) {
+                Ok(info) => {
                     found = Some(crate::event::MovieInfo {
                         frames: info.frames,
                         width: info.width,
@@ -392,25 +391,9 @@ impl Vm {
         found
     }
 
-    /// 解析 `CG[FILE]` 的像素尺寸:按工程 `yscfg` 扩展名序尝试 `.png/.bmp/
-    /// .jpg/.gif`,只读图像头。结果(含失败)缓存,避免每帧重读。
-    ///
-    /// 候选序与渲染器 `TextureStore::candidates` **同口径**:键已带扩展名时
-    /// 先按原样查,再按探测序补扩展名。两处不一致会造成「渲染器画得出、
-    /// VM 量不到尺寸」:按钮的 `@BT.SX/SY` 来自 `CGINFO[SX/SY]`,为 0 时
-    /// 命中矩形退化成点,点击永远不生效。
-    ///
-    /// 这是 [`crate::image`] 的唯一调用点;尺寸语义来自引擎 `CGINFO[SX/SY]`
-    /// = 已装载纹理尺寸,证据与分层说明见 DIV-GFX-024 / EVID-J3-03。
-    pub(super) fn resolve_asset_size(&mut self, key: &[u8]) -> Option<(u32, u32)> {
-        if let Some(hit) = self.asset_size_cache.get(key) {
-            return *hit;
-        }
-        let mut found = None;
+    /// 构造 `CG[FILE]` 候选扩展名路径(与 `TextureStore::candidates` 同口径)。
+    fn image_candidates(&self, key: &[u8]) -> Vec<Vec<u8>> {
         let ext_order = self.tables.boot.config.image_ext_order;
-        // 0.500 换了扩展码表(1=bmp/2=png/5=ydg…),必须与渲染器
-        // `ImageFormat::from_code_v500` 同表;否则渲染器找得到 `.ydg`、
-        // 这里却探不到,`CGINFO[SX/SY]` 退化为 0(按钮命中区成点)。
         let v500 = self.tables.boot.yscm.version == 500;
         let mut candidates: Vec<Vec<u8>> = Vec::new();
         if has_image_extension_with(key, self.name_text_codec()) {
@@ -429,8 +412,6 @@ impl Vm {
                 candidates.push(path);
             }
         }
-        // `.webp` 是通用扩展名能力,不参与 `yscfg` 码表(码表因版本而异);
-        // 无显式扩展名时在码表候选之后追加一次。
         if !has_image_extension_with(key, self.name_text_codec()) {
             let mut path = key.to_vec();
             path.extend_from_slice(b".webp");
@@ -438,6 +419,59 @@ impl Vm {
                 candidates.push(path);
             }
         }
+        candidates
+    }
+
+    /// 纯内存定位已存在的图像 `LookupKey`(零 I/O,供 `CG`/`CGINFO` 并发预取)。
+    pub(crate) fn resolve_image_lookup(&self, key: &[u8]) -> Option<yu_vfs::LookupKey> {
+        for path in self.image_candidates(key) {
+            let Ok(lookup) = yu_vfs::LookupKey::new(&path, yu_vfs::Codec::Cp932) else {
+                continue;
+            };
+            if self.src.exists(&lookup) {
+                return Some(lookup);
+            }
+        }
+        None
+    }
+
+    /// 排空图形宿主刚登记的 `CG[FILE]` 资产提示并发出非阻塞并发范围预取。
+    pub(crate) fn flush_gfx_prefetch_hints(&self, host: &mut dyn crate::event::GraphicsHost) {
+        let mut hints = Vec::new();
+        host.take_prefetch_hints(&mut hints);
+        if hints.is_empty() {
+            return;
+        }
+        let mut lookups = Vec::with_capacity(hints.len());
+        for key in &hints {
+            if self.asset_size_cache.contains_key(key) {
+                continue;
+            }
+            if let Some(lookup) = self.resolve_image_lookup(key) {
+                lookups.push(lookup);
+            }
+        }
+        if !lookups.is_empty() {
+            self.src.prefetch_keys(&lookups);
+        }
+    }
+
+    /// 解析 `CG[FILE]` 的像素尺寸:按工程 `yscfg` 扩展名序尝试 `.png/.bmp/
+    /// .jpg/.gif`,只读图像头。结果(含失败)缓存,避免每帧重读。
+    ///
+    /// 候选序与渲染器 `TextureStore::candidates` **同口径**:键已带扩展名时
+    /// 先按原样查,再按探测序补扩展名。两处不一致会造成「渲染器画得出、
+    /// VM 量不到尺寸」:按钮的 `@BT.SX/SY` 来自 `CGINFO[SX/SY]`,为 0 时
+    /// 命中矩形退化成点,点击永远不生效。
+    ///
+    /// 这是 [`crate::image`] 的唯一调用点;尺寸语义来自引擎 `CGINFO[SX/SY]`
+    /// = 已装载纹理尺寸,证据与分层说明见 DIV-GFX-024 / EVID-J3-03。
+    pub(super) fn resolve_asset_size(&mut self, key: &[u8]) -> Option<(u32, u32)> {
+        if let Some(hit) = self.asset_size_cache.get(key) {
+            return *hit;
+        }
+        let mut found = None;
+        let candidates = self.image_candidates(key);
         'probe: for path in candidates {
             // 先只读文件头:PNG/BMP/GIF 的尺寸都在前 26 字节内,JPEG 走段链
             // 到 SOF。整读一张按钮贴图(实测平均 359 KB)只为取宽高是纯浪费
@@ -682,14 +716,7 @@ impl Vm {
                         ask.push(ArgValue::new(mfile_slot, Value::Int(1)));
                         if let Ok(Value::Str(key)) = host.query("CGINFO", &ask) {
                             if !key.is_empty() {
-                                // 资产**不存在**时按 0×0 回填,不报错:
-                                // 官方 `CGINFO[SX/SY]` 直接读图层 `+0x78/+0x7c`
-                                // 的矩形,`CG[FILE=…]` 装载失败时该矩形保持 0
-                                // (与 `query_layer_size` 对 `TextureRef::None`
-                                // 返回 0 同一取证)。按钮系统会主动查询
-                                // `*_bt3/_bt4` 这类**派生**层名(包里只有
-                                // `_on/_na/_mask`),按错误处理会刷诊断并把
-                                // `LET` 留在旧值上。
+                                self.flush_gfx_prefetch_hints(host.as_mut());
                                 let (w, h) = self.resolve_asset_size(&key).unwrap_or((0, 0)); // silent-ok: 资产缺失 ⇒ 官方矩形 0
                                 host.note_asset_size(&key, w, h);
                                 resolved = match wanted {

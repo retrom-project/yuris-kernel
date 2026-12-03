@@ -41,7 +41,7 @@ fn main() {
         r.space == VarSpace::At && r.id == 1177 && !slot.dims.is_empty()
     }) {
         let mut shown = 0usize;
-        for (i, v) in arr.data.iter().enumerate() {
+        for (i, v) in arr.to_values().iter().enumerate() {
             if let Value::Int(n) = v {
                 if n != &0 {
                     println!("@1177[{i}] = {n}");
@@ -54,7 +54,7 @@ fn main() {
         }
         println!("@1177 nonzero shown={shown}");
         for idx in [141usize * 256 + 44, 44 * 256 + 141, 141 * 256 + 45, 142 * 256 + 44, 141 * 256 + 0, 0] {
-            let v = arr.data.get(idx).map(|v| format!("{v:?}")).unwrap_or_default();
+            let v = arr.to_values().get(idx).map(|v| format!("{v:?}")).unwrap_or_default();
             println!("@1177[{idx}] = {v}");
         }
     }
