@@ -32,7 +32,7 @@ jobs:
       - name: Test native crates and worker store
         run: |
           cargo clippy --locked --no-deps --target wasm32-unknown-unknown -p yu-host-retrom -- -D warnings
-          cargo test --locked -p yu-vfs -p yu-gfx -p yu-rt -p yu-backend-wgpu -p yu-host-retrom --lib -j4
+          cargo test --locked -p yu-vfs -p yu-gfx -p yu-rt -p yu-engine -p yu-sound -p yu-movie-plmpeg -p yu-backend-wgpu -p yu-host-retrom --lib -j4
           cargo test --locked -p yu-gfx --test group -j4
           cargo test --locked -p yu-rt --test fixture -j4
           npm ci --prefix platform/retrom
