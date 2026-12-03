@@ -647,33 +647,21 @@ pub(crate) fn is_helper_exe(path: &Path) -> bool {
 /// 生效;数据也说不出唯一解才放弃。发行包与 exe 是配套的:数据是 GBK
 /// 时,带 GBK 表的那只 exe 胜出。
 fn static_codec_for_v555(project: &Project) -> Option<(Codec, String)> {
+    const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
     let version = project.ysc_version()?;
-    if !yu_rt::semantics::SemanticProfile::from_yscm_version(version).is_v555() {
+    if !yu_rt::semantics::SemanticProfile::from_yscm_version(version).is_v555_family() {
         return None;
     }
-    let entries = std::fs::read_dir(project.root()).ok()?;
-    let mut exes: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        })
-        .collect();
-    exes.sort_by_key(|path| std::fs::metadata(path).map(|m| m.len()).unwrap_or(0));
-    exes.reverse();
+    let exes = project.list_root_exes(MAX_EXE_BYTES);
     // 按 Codec::ALL 的稳定顺序收集候选;同编码只保留体积最大的 exe 证据。
     let mut evidence: Vec<(Codec, String)> = Vec::new();
-    for exe in exes {
+    for (_, exe) in exes {
         // 安装器/设置器/宿主 exe 不是构建本体:它们的静态表不参与判定
         // (<v555-1> 实测 `游戏设置.exe` 是 helper,主 exe 才是真值)。
         if is_helper_exe(&exe) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&exe) else {
+        let Some(bytes) = project.read_listed_file(&exe) else {
             continue;
         };
         let Some(codec) = static_codec_in_bytes(&bytes) else {
@@ -898,16 +886,24 @@ fn script_id_of_name(name: &[u8]) -> Option<u32> {
 /// GBK=全 1),再核对完整 256 字节。避免对 3.5MB exe 做 256 字节窗口
 /// 全量比较(debug 下会拖慢启动)。
 fn static_codec_in_bytes(bytes: &[u8]) -> Option<Codec> {
-    // 0xA0..0xFF 的特征:CP932=`0…0,1…1,0`、Big5=`0,1…1,0`、
-    // GBK=`1…1,0`。尾部的 0 让特征不会和 exe 里的 0xFF 填充连成一片。
+    // 0xA0..0xFF 的特征:CP932=`0…0,1…1,0`、Big5=`0,1…1,0`(v555 含 0xFD..=0xFE,
+    // v500 到 0xFC)、GBK=`1…1,0`。尾部的 0 让特征不会和 exe 里的 0xFF 填充连成一片。
     const SIGNATURE_AT: usize = 0xA0;
     const SIGNATURE_LEN: usize = 0x60;
     if bytes.len() < 256 {
         return None;
     }
+    let candidates: [(Codec, [u8; 256]); 4] = [
+        (Codec::Cp932, lead_table(Codec::Cp932)),
+        (Codec::Gbk, lead_table(Codec::Gbk)),
+        (Codec::Big5, lead_table(Codec::Big5)),
+        (Codec::Big5, lead_table_big5_v500()),
+    ];
     let mut hits = Vec::new();
-    for codec in [Codec::Cp932, Codec::Gbk, Codec::Big5] {
-        let table = lead_table(codec);
+    for (codec, table) in candidates {
+        if hits.contains(&codec) {
+            continue;
+        }
         let signature = &table[SIGNATURE_AT..SIGNATURE_AT + SIGNATURE_LEN];
         let mut found = false;
         for position in memchr::memmem::find_iter(bytes, signature) {
@@ -928,6 +924,18 @@ fn static_codec_in_bytes(bytes: &[u8]) -> Option<Codec> {
     } else {
         None
     }
+}
+
+/// v500 繁中官方构建的 256 字节 Big5 lead 表(`0x81..=0x9F | 0xA1..=0xC6 | 0xC9..=0xFC`)。
+fn lead_table_big5_v500() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    for (byte, slot) in table.iter_mut().enumerate() {
+        *slot = u8::from(matches!(
+            byte as u8,
+            0x81..=0x9F | 0xA1..=0xC6 | 0xC9..=0xFC
+        ));
+    }
+    table
 }
 
 /// 官方 256 字节 lead 表(1 = 双字节前导)。
@@ -1292,6 +1300,9 @@ fn read_any(
             return Ok(Some(bytes));
         }
     }
+    if let Some(bytes) = project.read_root_file_ci(root_name) {
+        return Ok(Some(bytes));
+    }
     let path = project.root().join(root_name);
     if path.is_file() {
         return std::fs::read(&path)
@@ -1611,5 +1622,13 @@ mod static_codec_scan_tests {
         assert_eq!(script_id_of_name(b"ysc.ybn"), None);
         assert_eq!(script_id_of_name(b"yst273.ybn"), None);
         assert_eq!(script_id_of_name(b"yst00a73.ybn"), None);
+    }
+
+    #[test]
+    fn static_codec_in_bytes_distinguishes_v500_and_v555_tables() {
+        assert_eq!(static_codec_in_bytes(&lead_table(Codec::Cp932)), Some(Codec::Cp932));
+        assert_eq!(static_codec_in_bytes(&lead_table(Codec::Gbk)), Some(Codec::Gbk));
+        assert_eq!(static_codec_in_bytes(&lead_table(Codec::Big5)), Some(Codec::Big5));
+        assert_eq!(static_codec_in_bytes(&lead_table_big5_v500()), Some(Codec::Big5));
     }
 }

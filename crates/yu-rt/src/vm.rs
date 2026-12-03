@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 
 use rustc_hash::FxHashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use yu_log::clock::Instant;
 
 use yu_format::text::{CodecConfig, DisplayConfig};
 use yu_log::{Boundary, Diag, LogSink, MemorySink};
@@ -326,6 +326,16 @@ impl Default for MovieState {
     }
 }
 
+/// Optional legacy `GOSUB`/`RETURN` argument/return slots (allocated lazily on legacy runtimes;
+/// never allocated on v555 where `other::gosub::GosubFrame` carries the 3-group arrays).
+#[derive(Clone, Debug, Default)]
+pub struct GosubSlots {
+    pub args: [Option<Value>; 16],
+    pub arg_flags: [bool; 16],
+    pub ret: [Option<Value>; 16],
+    pub ret_flags: [bool; 16],
+}
+
 /// `GOSUB` 一层(引擎命令对象 §3.12 的可执行投影)。
 #[derive(Clone, Debug, Default)]
 pub struct GosubFrame {
@@ -333,12 +343,7 @@ pub struct GosubFrame {
     pub return_pc: u32,
     /// 进入时变量域基址 A(引擎 `task+0x3e`)。
     pub base_a: u8,
-    /// `PINT/PFLT/PSTR`(编号 1..16;`None` = 未传)。
-    pub args: [Option<Value>; 16],
-    pub arg_flags: [bool; 16],
-    /// `RETURN` 填回的 `RINT/RFLT/RSTR`。
-    pub ret: [Option<Value>; 16],
-    pub ret_flags: [bool; 16],
+    pub slots: Option<Box<GosubSlots>>,
     /// `GOSUB` 进入时的块/循环栈深度;`RETURN` 截断回该深度。
     ///
     /// 证据:引擎 RETURN 处理器 `0x44b418` 用帧里记录的深度 truncate
@@ -357,8 +362,16 @@ impl GosubFrame {
             return_script,
             return_pc,
             base_a,
-            ..Default::default()
+            slots: None,
+            if_depth: 0,
+            loop_depth: 0,
         }
+    }
+
+    #[inline]
+    pub fn slots_mut(&mut self) -> &mut GosubSlots {
+        self.slots
+            .get_or_insert_with(|| Box::new(GosubSlots::default()))
     }
 }
 
@@ -405,6 +418,7 @@ pub struct ExecState {
     /// `TASKINFO[NEXTVOICE]`(`0x452708`)直接读回。
     pub next_voice: i64,
     pub frames: Vec<GosubFrame>,
+    pub(crate) other_frames: Vec<crate::other::gosub::GosubFrame>,
     pub if_stack: Vec<IfFrame>,
     pub loops: Vec<LoopFrame>,
     pub task_ints: [i64; 16],
@@ -421,6 +435,7 @@ impl ExecState {
             text_line: 0,
             next_voice: 0,
             frames: vec![GosubFrame::new(script_id, pc, 0)],
+            other_frames: Vec::new(),
             if_stack: Vec::new(),
             loops: Vec::new(),
             task_ints: [0; 16],
@@ -430,10 +445,48 @@ impl ExecState {
     }
 }
 
+/// Startup-resolved fast-dispatch tag for hot system variable IDs (`id < sys_count`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SysVarFast {
+    Other,
+    Lc,
+    PInt,
+    PFlg,
+    RInt,
+    RFlg,
+    TInt,
+}
+
+#[inline(always)]
+fn fast_param_index(indices: &[i64]) -> Option<usize> {
+    let n = indices.first().copied().unwrap_or(1);
+    if (1..=16).contains(&n) {
+        Some((n - 1) as usize)
+    } else {
+        None
+    }
+}
+
+fn build_sysvar_fast(sysvars: &crate::sysvar_abi::SysVarTable, sys_count: u16) -> Vec<SysVarFast> {
+    (0..usize::from(sys_count))
+        .map(|id| match sysvars.get(id as u16).map(|d| d.name.as_str()) {
+            Some("_LC") => SysVarFast::Lc,
+            Some("_PINT") => SysVarFast::PInt,
+            Some("_PFLG") => SysVarFast::PFlg,
+            Some("_RINT") => SysVarFast::RInt,
+            Some("_RFLG") => SysVarFast::RFlg,
+            Some("_TINT") => SysVarFast::TInt,
+            _ => SysVarFast::Other,
+        })
+        .collect()
+}
+
 /// 一条命令的视图(已从脚本里取出,避免执行期借用脚本)。
 #[derive(Default)]
 pub struct Cmd {
     pub opcode: u8,
+    /// Startup-resolved dispatch tag cached on the command to avoid per-instruction `handler_of` lookups.
+    pub kind: crate::vm::handlers::HandlerKind,
     pub name: String,
     pub pc: u32,
     pub windows: Vec<CmdWindow>,
@@ -448,6 +501,8 @@ pub struct Cmd {
     /// 非 `VARACT` 恒 `None`。参数名来自工程 ysc 表,启动后不变 ⇒ 站点级
     /// 静态事实可缓存。
     pub varact_plan: Option<VaractPlan>,
+    /// Pre-resolved declaration element type for `INT/FLT/STR/S_*` commands.
+    pub decl_ty: Option<ElemType>,
 }
 
 /// `VARACT` 的参数名计划(按 ysc 参数名解析一次;槽号在版本间会位移,
@@ -488,6 +543,8 @@ pub struct CmdWindow {
     pub instrs: Option<Rc<[crate::expr::RawInstr]>>,
     /// 单条字面量窗口的常量值(常量折叠;`None` = 需要正常求值)。
     pub const_value: Option<Value>,
+    /// Pre-resolved label jump target when window 0 of `GOSUB`/`GO` is a static label literal.
+    pub const_label: Option<LabelTarget>,
     /// 左值窗口的预编译下标计划(仅首条为变量引用的窗口;`None` = 走通用路径)。
     pub lvalue_plan: Option<crate::expr::LValuePlan>,
     /// 简单值表达式预编译(IF 条件 / LET 右值等;`None` = 走通用栈机)。
@@ -528,18 +585,18 @@ pub struct LabelTarget {
 /// (`Engine::tick`)不注入,保持固定步长。
 #[derive(Clone, Copy, Debug)]
 pub struct HostClock {
-    anchor: std::time::Instant,
+    anchor: yu_log::clock::Instant,
     base_ms: u32,
 }
 
 impl HostClock {
-    pub fn new(anchor: std::time::Instant, base_ms: u32) -> Self {
+    pub fn new(anchor: yu_log::clock::Instant, base_ms: u32) -> Self {
         Self { anchor, base_ms }
     }
 
     /// 锚点以来的实时毫秒(饱和到 `u32`;锚点在未来时按 0 计)。
     pub fn now_ms(&self) -> u32 {
-        let elapsed = std::time::Instant::now()
+        let elapsed = yu_log::clock::Instant::now()
             .saturating_duration_since(self.anchor)
             .as_millis();
         self.base_ms
@@ -632,9 +689,11 @@ pub struct Vm {
     disk_free_bytes: Option<u64>,
     /// `MATH[RND]` 的 MT19937(DIV-RT-014)。
     rng: crate::rng::Mt19937,
-    record_events: bool,
+    pub(crate) record_events: bool,
     /// opcode → 处理器类别表(启动期按工程 yscm 名字解析)。
     handler_of: Vec<crate::vm::handlers::HandlerKind>,
+    /// Startup-resolved fast-dispatch tag for hot system variables (`id < sys_count`).
+    sysvar_fast: Vec<SysVarFast>,
     /// `(opcode, 参数槽)` → (1 基编号, 目标类型):启动期从工程 ysc 表解析一次。
     /// `GOSUB`/`RETURN` 的参数计划直接查表,不再每次扫参数名字符串。
     param_plans: Vec<Vec<(usize, crate::expr::ParamTy)>>,
@@ -780,6 +839,7 @@ pub struct Vm {
     /// 命令名按 `(cur_script, cur_pc)` 从取指缓存惰性取,不逐条克隆 Rc。
     cur_script: u32,
     cur_pc: u32,
+    cur_opcode: u16,
     /// 当前任务 id。`other` 运行面按借用查 GOSUB 栈(仅首次插入才 clone),
     /// 因此需要 crate 内可见。
     pub(crate) cur_task: String,
@@ -919,6 +979,7 @@ impl Vm {
             total.min(i64::MAX as u64) as i64
         };
         // 逐命令命中计数按工程 yscm 的命令数开表(下标 = opcode)。
+        let sysvar_fast = build_sysvar_fast(&tables.boot.sysvars, sys_count);
         let command_hits = vec![0u64; handler_of.len()];
         let handler_len = command_hits.len();
 
@@ -975,6 +1036,7 @@ impl Vm {
             rng: crate::rng::Mt19937::new(cfg.rng_seed),
             record_events: cfg.record_events,
             handler_of,
+            sysvar_fast,
             param_plans,
             cmd_cache: Vec::new(),
             eval_scratch: Vec::new(),
@@ -1030,6 +1092,7 @@ impl Vm {
             events_dropped: 0,
             cur_script: script_id,
             cur_pc: pc,
+            cur_opcode: u16::MAX,
             cur_task: MAIN_TASK_ID.to_string(),
             cur_task_seq: u64::MAX,
             task_view: Vec::new(),
@@ -1450,6 +1513,7 @@ impl Vm {
         // 避免污染;脚本路径的诊断仍由 `step_command` 正常发出。
         if let Some(state) = self.other.as_ref() {
             state.read_diags.borrow_mut().clear();
+            state.has_read_diags.set(false);
         }
         result
     }
@@ -1513,6 +1577,7 @@ impl Vm {
     }
 
     /// 当前正在执行的任务 id(独立运行面按任务分栈用)。
+    #[allow(dead_code)]
     pub(crate) fn current_task(&self) -> &str {
         &self.cur_task
     }
@@ -2399,8 +2464,12 @@ impl Vm {
             let frame = self.frame;
             let script = Some(self.cur_script);
             let pc = Some(self.cur_pc);
-            if let Some(host) = self.graphics_host.as_mut() {
+            if let Some(mut host) = self.graphics_host.take() {
                 host.apply_domain(domain, name, &args, frame, script, pc);
+                if domain == crate::event::Domain::Graphics && name == "CG" {
+                    self.flush_gfx_prefetch_hints(host.as_mut());
+                }
+                self.graphics_host = Some(host);
             }
             return;
         }
@@ -2440,8 +2509,19 @@ impl Vm {
         );
         let mut consumed_by_host = false;
         if graphics_relevant {
-            if let Some(host) = self.graphics_host.as_mut() {
+            if let Some(mut host) = self.graphics_host.take() {
                 host.apply_event(&ev);
+                if matches!(
+                    &ev,
+                    VmEvent::DomainCall {
+                        domain: crate::event::Domain::Graphics,
+                        name,
+                        ..
+                    } if name == "CG"
+                ) {
+                    self.flush_gfx_prefetch_hints(host.as_mut());
+                }
+                self.graphics_host = Some(host);
                 // 只有同步宿主确实消费过,才能安全跳过入队;没有宿主的
                 // 测试/探针仍依赖 `drain_events` 驱动 `GfxState`。
                 consumed_by_host = true;
@@ -2535,6 +2615,18 @@ impl Vm {
             .map(Rc::clone)
     }
 
+    /// 当前命令名(诊断用):优先按 `(cur_script, cur_pc)` 读取指缓存,
+    /// `pump_task` 借出脚本切片期间回退 `yscm[cur_opcode]`,零 `Rc` 克隆。
+    fn current_cmd_name(&self) -> Option<String> {
+        if let Some(cmd) = self.current_cmd() {
+            return Some(cmd.name.clone());
+        }
+        u8::try_from(self.cur_opcode)
+            .ok()
+            .and_then(|op| self.tables.boot.yscm.command(op))
+            .map(|decl| decl.name.clone())
+    }
+
     /// 给诊断补脚本位置(仅当调用点没给 `Loc`)。
     pub(crate) fn locate(&self, d: Diag) -> Diag {
         if !matches!(d.where_, yu_log::Loc::None) {
@@ -2542,7 +2634,7 @@ impl Vm {
         }
         let file = self.script_name(self.cur_script);
         let task = (!self.cur_task.is_empty()).then(|| self.cur_task.clone());
-        let cmd = self.current_cmd().map(|cmd| cmd.name.clone());
+        let cmd = self.current_cmd_name();
         diag::at_script_task(d, file, task, self.cur_pc, cmd)
     }
 
@@ -2762,6 +2854,16 @@ impl Vm {
                 payload = bytes;
             }
             let const_value = instrs.as_deref().and_then(crate::expr::const_value_instrs);
+            let const_label = if window_index == 0 && matches!(name, "GOSUB" | "GO") {
+                match &const_value {
+                    Some(Value::Str(label_name)) if !label_name.is_empty() => {
+                        self.find_label_target(label_name)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let lvalue_plan = instrs.as_deref().and_then(crate::expr::lvalue_plan);
             let simple = instrs.as_deref().and_then(crate::expr::simple_expr);
             // 解码失败,或含「执行到必然 Err」的指令 ⇒ 事件参数求值可直接跳过
@@ -2775,15 +2877,27 @@ impl Vm {
                 payload: payload.to_vec(),
                 instrs,
                 const_value,
+                const_label,
                 lvalue_plan,
                 simple,
                 eval_fails,
             });
         }
         cmd.opcode = group.opcode;
+        cmd.kind = self
+            .handler_of
+            .get(group.opcode as usize)
+            .copied()
+            .unwrap_or(crate::vm::handlers::HandlerKind::Unknown);
         cmd.name.clear();
         cmd.name.push_str(name);
         cmd.pc = st.pc;
+        cmd.decl_ty = match name {
+            "INT" | "S_INT" => Some(ElemType::Int),
+            "FLT" | "S_FLT" => Some(ElemType::Float),
+            "STR" | "S_STR" => Some(ElemType::Str),
+            _ => None,
+        };
         // `VARACT` 的参数名计划:站点级静态事实,执行期不再逐次扫描参数名。
         cmd.varact_plan = (name == "VARACT")
             .then(|| handlers::build_varact_plan(&cmd.param_names, &cmd.windows));
@@ -2930,20 +3044,142 @@ impl Vm {
         Ok(decoded)
     }
 
+    /// Fast integer evaluation of a precompiled array index expression.
+    #[inline]
+    pub(crate) fn eval_index_int_fast(
+        &mut self,
+        st: &ExecState,
+        expr: crate::expr::IndexExpr,
+    ) -> Result<Option<i64>, Diag> {
+        let codec = self.script_codec;
+        let mut access = VmAccess { vm: self, st };
+        Evaluator::with_codec(&mut access, codec).eval_index_fast_int(expr)
+    }
+
+    /// O(1) unboxed integer read for hot system variables (`_LC`, `_PINT`, `_RINT`, `_PFLG`, `_RFLG`, `_TINT`).
+    /// Returns `None` to fall back to general `sysvar::read`.
+    #[inline]
+    pub(crate) fn read_sysvar_int_fast(
+        &self,
+        st: &ExecState,
+        id: u16,
+        indices: &[i64],
+    ) -> Option<Result<i64, Diag>> {
+        let kind = self.sysvar_fast.get(usize::from(id)).copied()?;
+        match kind {
+            SysVarFast::Lc => Some(Ok(st.loops.last().map_or(0, |l| l.counter))),
+            SysVarFast::PInt => {
+                let n = fast_param_index(indices)?;
+                if self.other.is_some() {
+                    Some(Ok(st.other_frames.last().map_or(0, |f| f.get_arg_int(n))))
+                } else {
+                    let frame = st.frames.last()?;
+                    match frame.slots.as_ref().and_then(|s| s.args[n].as_ref()) {
+                        None => Some(Ok(0)),
+                        Some(Value::Int(v)) => Some(Ok(*v)),
+                        Some(_) => None,
+                    }
+                }
+            }
+            SysVarFast::PFlg => {
+                let n = fast_param_index(indices)?;
+                if self.other.is_some() {
+                    Some(Ok(st
+                        .other_frames
+                        .last()
+                        .map_or(0, |f| i64::from((f.arg_flags_mask & (1u16 << n)) != 0))))
+                } else {
+                    Some(Ok(st
+                        .frames
+                        .last()
+                        .and_then(|f| f.slots.as_ref())
+                        .map_or(0, |s| i64::from(s.arg_flags[n]))))
+                }
+            }
+            SysVarFast::RInt => {
+                let n = fast_param_index(indices)?;
+                if self.other.is_some() {
+                    Some(Ok(st.other_frames.last().map_or(0, |f| f.get_ret_int(n))))
+                } else {
+                    let frame = st.frames.last()?;
+                    match frame.slots.as_ref().and_then(|s| s.ret[n].as_ref()) {
+                        None => Some(Ok(0)),
+                        Some(Value::Int(v)) => Some(Ok(*v)),
+                        Some(_) => None,
+                    }
+                }
+            }
+            SysVarFast::RFlg => {
+                let n = fast_param_index(indices)?;
+                if self.other.is_some() {
+                    Some(Ok(st
+                        .other_frames
+                        .last()
+                        .map_or(0, |f| i64::from((f.ret_flags_mask & (1u16 << n)) != 0))))
+                } else {
+                    Some(Ok(st
+                        .frames
+                        .last()
+                        .and_then(|f| f.slots.as_ref())
+                        .map_or(0, |s| i64::from(s.ret_flags[n]))))
+                }
+            }
+            SysVarFast::TInt => {
+                let n = fast_param_index(indices)?;
+                Some(Ok(st.task_ints[n]))
+            }
+            SysVarFast::Other => None,
+        }
+    }
+
+    /// Fast integer/value window evaluation without boxing `Value::Int` on the `SimpleExpr`/`Const` path.
+    #[inline]
+    pub(crate) fn eval_window_raw(
+        &mut self,
+        st: &ExecState,
+        w: &CmdWindow,
+    ) -> Result<Result<i64, Value>, Diag> {
+        if let Some(value) = &w.const_value {
+            return Ok(match value {
+                Value::Int(i) => Ok(*i),
+                other => Err(other.clone()),
+            });
+        }
+        if let Some(simple) = w.simple.as_ref() {
+            let codec = self.script_codec;
+            let mut access = VmAccess { vm: self, st };
+            return Evaluator::with_codec(&mut access, codec).eval_simple_raw(simple);
+        }
+        let v = self.eval_window(st, w)?;
+        Ok(match v {
+            Value::Int(i) => Ok(i),
+            other => Err(other),
+        })
+    }
+
     /// 已填充命令窗口的求值(优先用 `fill_cmd` 时的预解码/常量折叠)。
     pub(crate) fn eval_window(&mut self, st: &ExecState, w: &CmdWindow) -> Result<Value, Diag> {
         if let Some(value) = &w.const_value {
             return Ok(value.clone());
         }
-        if let Some(simple) = w.simple {
+        if let Some(simple) = w.simple.as_ref() {
             let codec = self.script_codec;
             let mut access = VmAccess { vm: self, st };
-            return Evaluator::with_codec(&mut access, codec).eval_simple(&simple);
+            return Evaluator::with_codec(&mut access, codec).eval_simple(simple);
         }
-        let instrs = match &w.instrs {
-            Some(instrs) => Rc::clone(instrs),
-            None => self.decoded_window(&w.payload)?,
-        };
+        if let Some(instrs) = w.instrs.as_deref() {
+            if let Some(var) = crate::expr::single_value_var(instrs) {
+                let mut access = VmAccess { vm: self, st };
+                return access.read(var, &[]);
+            }
+            let mut stack = std::mem::take(&mut self.eval_scratch);
+            let mut access = VmAccess { vm: self, st };
+            let r = Evaluator::with_codec(&mut access, self.script_codec)
+                .eval_value_instrs(instrs, &mut stack);
+            self.eval_scratch = stack;
+            return r;
+        }
+        let instrs = self.decoded_window(&w.payload)?;
         if let Some(var) = crate::expr::single_value_var(&instrs) {
             let mut access = VmAccess { vm: self, st };
             return access.read(var, &[]);
@@ -2974,11 +3210,12 @@ impl Vm {
         if let Some(value) = &w.const_value {
             return value.to_int_param();
         }
-        if let Some(simple) = w.simple {
+        if let Some(simple) = w.simple.as_ref() {
             let codec = self.script_codec;
             let mut access = VmAccess { vm: self, st };
             return Evaluator::with_codec(&mut access, codec)
-                .eval_simple(&simple)?
+                .with_int_flavor()
+                .eval_simple(simple)?
                 .to_int_param();
         }
         let instrs = match &w.instrs {
@@ -3368,7 +3605,11 @@ impl VarAccess for VmAccess<'_> {
         }
     }
 
+    #[inline(always)]
     fn read_scalar_int(&mut self, var: VarRef) -> Result<Option<i64>, Diag> {
+        if var.space == VarSpace::At && var.id >= self.vm.sys_count {
+            return Ok(self.vm.store.scalar_int_at(var.id));
+        }
         // V2 的 `$@` 必须走 `read` 的字符串转换;快速整数路径不适用。
         if var.space == VarSpace::LegacyStr && self.vm.script_is_v2(self.st.script_id) {
             return Ok(None);
@@ -3390,9 +3631,45 @@ impl VarAccess for VmAccess<'_> {
             ));
         }
         if var.id < self.vm.sys_count {
+            if let Some(res) = self.vm.read_sysvar_int_fast(self.st, var.id, &[]) {
+                return res.map(Some);
+            }
             return Ok(crate::sysvar::read(self.vm, self.st, var, &[])?.as_int());
         }
         Ok(self.vm.store.scalar_int(var))
+    }
+
+    #[inline(always)]
+    fn read_int_indices(&mut self, var: VarRef, indices: &[i64]) -> Result<Option<i64>, Diag> {
+        if var.space == VarSpace::At && var.id >= self.vm.sys_count {
+            return self.vm.store.read_int(var, indices);
+        }
+        if var.space == VarSpace::LegacyStr && self.vm.script_is_v2(self.st.script_id) {
+            return Ok(None);
+        }
+        let var = if var.space.is_legacy() {
+            self.vm.canonical_var(var)
+        } else {
+            var
+        };
+        if matches!(var.space, VarSpace::Other(_)) {
+            return Err(diag::unimplemented(
+                code::rt::EXPR_UNSUPPORTED,
+                Boundary::Script,
+                format!(
+                    "变量空间前缀 {:#04x}({})未取证:手册只定义 `@`/`$`(DIV-RT-017)",
+                    var.space.prefix(),
+                    var.display()
+                ),
+            ));
+        }
+        if var.id < self.vm.sys_count {
+            if let Some(res) = self.vm.read_sysvar_int_fast(self.st, var.id, indices) {
+                return res.map(Some);
+            }
+            return Ok(None);
+        }
+        self.vm.store.read_int(var, indices)
     }
 }
 
@@ -3427,63 +3704,409 @@ impl TaskExecutor for Vm {
         // 装箱后这次移动只有指针 + 键,不再是 700B 整块。
         let (id, mut st) = self.exec_slot.take().expect("刚刚填过");
         let res = self.step_one(&mut st, task);
-        // 同步任务记录(pc/脚本号;引擎 `task+0x20/+0x3c`)。
-        task.pc = st.pc;
-        task.script_id = st.script_id;
+        self.finish_step_result(id, st, task, res)
+    }
 
-        match res {
-            Ok(out) => {
-                // `END` 也结束执行者本身(全程序退出由调度器收束整条链),
-                // 执行位与 `TaskFinish` 事件口径与基帧 RETURN 一致。
-                let finishing =
-                    matches!(out, StepOutcome::Finish | StepOutcome::ExitProgram { .. });
-                if !finishing {
-                    self.exec_slot = Some((id, st));
-                    // 文本行尾让出:任务级等待(引擎 `task+9`)由调度器记录,
-                    // 推进输入出现时清标志(REA 0x44c451 / 0x4046fc)。
-                } else {
-                    self.emit(VmEvent::TaskFinish {
-                        frame: self.frame,
-                        id: id.clone(),
-                    });
+    /// Tight monomorphized task pump: keeps `(id, st)` unboxed across consecutive `Continue`
+    /// commands until `Yield`/`Finish`/`ExitProgram`/`Err`, a scheduler effect is emitted,
+    /// or `cap` commands have run — avoiding per-command `dyn TaskExecutor` dispatch,
+    /// `exec_slot` take/restore, and `drain_effects()` calls.
+    fn pump_task(
+        &mut self,
+        task: &mut TaskNode,
+        cap: Option<usize>,
+    ) -> (usize, Option<Result<StepOutcome, String>>) {
+        let cached = self.exec_slot.is_some() && self.exec_slot_seq == task.seq;
+        if !cached {
+            self.flush_exec_slot();
+            let Some((id, st)) = self.exec.remove_entry(&task.id) else {
+                return (0, Some(Ok(StepOutcome::Finish)));
+            };
+            self.exec_slot = Some((id, st));
+            self.exec_slot_seq = task.seq;
+        }
+        let (id, mut st) = self.exec_slot.take().expect("刚刚填过");
+        if self.cur_task_seq != task.seq {
+            self.cur_task_seq = task.seq;
+            self.cur_task.clear();
+            self.cur_task.push_str(&task.id);
+        }
+        let mut pumped = 0usize;
+        if self.prof_commands || self.record_events {
+            loop {
+                if let Some(limit) = cap {
+                    if pumped >= limit {
+                        task.pc = st.pc;
+                        task.script_id = st.script_id;
+                        self.exec_slot = Some((id, st));
+                        return (pumped, None);
+                    }
                 }
-                Ok(out)
+                let res = self.step_one(&mut st, task);
+                match res {
+                    Ok(StepOutcome::Continue) => {
+                        if !self.pending_effects.is_empty() {
+                            task.pc = st.pc;
+                            task.script_id = st.script_id;
+                            self.exec_slot = Some((id, st));
+                            return (pumped, Some(Ok(StepOutcome::Continue)));
+                        }
+                        pumped += 1;
+                    }
+                    Err(e) => {
+                        let out = self.handle_step_error(&id, e);
+                        if matches!(out, Ok(StepOutcome::Continue)) && self.pending_effects.is_empty() {
+                            pumped += 1;
+                            continue;
+                        }
+                        task.pc = st.pc;
+                        task.script_id = st.script_id;
+                        if out.is_ok() {
+                            self.exec_slot = Some((id, st));
+                        }
+                        return (pumped, Some(out));
+                    }
+                    Ok(other) => {
+                        task.pc = st.pc;
+                        task.script_id = st.script_id;
+                        let out = self.finish_step_result(id, st, task, Ok(other));
+                        return (pumped, Some(out));
+                    }
+                }
             }
-            Err(e) => {
-                // 错误也是事件(architecture §8);带脚本位置(R11)。
-                let (VmError::Fatal(d) | VmError::Diag(d)) = &e;
-                let code = d.code.to_string();
-                let detail = d.detail.clone();
-                let recoverable = matches!(
-                    d.severity,
-                    yu_log::Severity::Unimplemented | yu_log::Severity::Recoverable
-                );
-                if matches!(d.severity, yu_log::Severity::Unimplemented) {
-                    let name = self
-                        .current_cmd()
-                        .map(|cmd| cmd.name.clone())
-                        .unwrap_or_default();
-                    self.note_unimplemented(&name);
-                }
-                let positioned = self.locate(d.clone());
-                self.events.push(VmEvent::Diag {
-                    frame: self.frame,
-                    code,
-                    detail,
-                });
-                self.emit_diag(positioned);
-                if recoverable {
-                    // `Unimplemented`/`Recoverable` = 挂号留痕后**继续**执行下一条
-                    // (该命令按未实装处理,无副作用)。architecture §8。
+        }
+
+        // Fast zero-Rc-clone interpreter loop (normal execution: !prof_commands && !record_events).
+        // Temporarily takes the active script's cached command slice out of `self.cmd_cache` so
+        // hot opcodes (IF/IFEND/LOOPEND/LET/INT/ELSE/IFBLEND/NOOP) run with direct `&Cmd` borrows
+        // and zero Rc refcount traffic; restores the slice before any slow/error/script-switch path.
+        #[inline(always)]
+        fn restore_cmd_cache(
+            cmd_cache: &mut [Vec<Option<Rc<Cmd>>>],
+            cached_script: &mut usize,
+            script_cmds: &mut Vec<Option<Rc<Cmd>>>,
+        ) {
+            if *cached_script < cmd_cache.len() {
+                cmd_cache[*cached_script] = std::mem::take(script_cmds);
+            } else {
+                script_cmds.clear();
+            }
+            *cached_script = usize::MAX;
+        }
+        let mut cached_script: usize = usize::MAX;
+        let mut script_cmds: Vec<Option<Rc<Cmd>>> = Vec::new();
+        macro_rules! restore_cmds {
+            () => {
+                restore_cmd_cache(&mut self.cmd_cache, &mut cached_script, &mut script_cmds);
+            };
+        }
+        loop {
+            if let Some(limit) = cap {
+                if pumped >= limit {
+                    restore_cmds!();
+                    task.pc = st.pc;
+                    task.script_id = st.script_id;
                     self.exec_slot = Some((id, st));
-                    Ok(StepOutcome::Continue)
-                } else {
-                    // `Fatal`:任务终止(官方继续策略未取证 ⇒ DIV-RT-005)。
-                    self.events.push(VmEvent::TaskFinish {
-                        frame: self.frame,
-                        id: id.clone(),
-                    });
-                    Err(e.to_string())
+                    return (pumped, None);
+                }
+            }
+            let sid = st.script_id as usize;
+            if sid != cached_script {
+                restore_cmds!();
+                if sid < self.cmd_cache.len() && !self.cmd_cache[sid].is_empty() {
+                    script_cmds = std::mem::take(&mut self.cmd_cache[sid]);
+                    cached_script = sid;
+                }
+            }
+            if let Some(Some(cmd)) = script_cmds.get(st.pc as usize) {
+                let kind = cmd.kind;
+                match kind {
+                    crate::vm::handlers::HandlerKind::Noop => {
+                        st.pc = st.pc.wrapping_add(1);
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        pumped += 1;
+                        continue;
+                    }
+                    crate::vm::handlers::HandlerKind::Ifend if !st.if_stack.is_empty() => {
+                        st.pc = st.pc.wrapping_add(1);
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        st.if_stack.pop();
+                        pumped += 1;
+                        continue;
+                    }
+                    crate::vm::handlers::HandlerKind::Ifblend if !st.if_stack.is_empty() => {
+                        let end_pc = st.if_stack[st.if_stack.len() - 1].end_pc;
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        st.pc = end_pc;
+                        pumped += 1;
+                        continue;
+                    }
+                    crate::vm::handlers::HandlerKind::Loopend if !st.loops.is_empty() => {
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        let last_idx = st.loops.len() - 1;
+                        let top = &mut st.loops[last_idx];
+                        let counter = top.counter + 1;
+                        if top.limit < 0 || counter <= top.limit {
+                            top.counter = counter;
+                            st.base_a = top.base_a;
+                            st.pc = top.body_pc;
+                        } else {
+                            st.pc = st.pc.wrapping_add(1);
+                            st.loops.pop();
+                        }
+                        pumped += 1;
+                        continue;
+                    }
+                    crate::vm::handlers::HandlerKind::If
+                        if cmd.windows.len() >= 3 && st.if_stack.len() < 64 =>
+                    {
+                        let end_pc = cmd.windows[2].rec.length;
+                        let else_pc = cmd.windows[1].rec.length;
+                        let to = if else_pc != 0 { else_pc } else { end_pc };
+                        if to != 0 {
+                            let cmd_pc = cmd.pc;
+                            let cmd_script = st.script_id;
+                            self.cur_script = cmd_script;
+                            self.cur_pc = cmd_pc;
+                            self.cur_opcode = u16::from(cmd.opcode);
+                            if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                                *hit += 1;
+                            }
+                            let res = self.eval_condition(&mut st, &cmd.windows[0]);
+                            match res {
+                                Ok(true) => {
+                                    st.pc = cmd_pc.wrapping_add(1);
+                                    st.if_stack.push(IfFrame {
+                                        entry_pc: cmd_pc,
+                                        end_pc,
+                                        base_a: st.base_a,
+                                        loop_depth: st.loops.len(),
+                                    });
+                                    if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
+                                        restore_cmds!();
+                                        self.drain_other_read_diags();
+                                    }
+                                    pumped += 1;
+                                    continue;
+                                }
+                                Ok(false) => {
+                                    // Fuse false `IF` + target `IFEND` (no `ELSE`, target cached
+                                    // as `Ifend`, within `cap`) to skip pushing/popping `if_stack`.
+                                    if else_pc == 0
+                                        && cap.is_none_or(|limit| pumped.saturating_add(2) <= limit)
+                                    {
+                                        if let Some(Some(end_cmd)) =
+                                            script_cmds.get(end_pc as usize)
+                                        {
+                                            if end_cmd.kind
+                                                == crate::vm::handlers::HandlerKind::Ifend
+                                            {
+                                                if let Some(hit) = self
+                                                    .command_hits
+                                                    .get_mut(end_cmd.opcode as usize)
+                                                {
+                                                    *hit += 1;
+                                                }
+                                                st.pc = end_pc.wrapping_add(1);
+                                                if self
+                                                    .other
+                                                    .as_ref()
+                                                    .is_some_and(|o| o.has_read_diags.get())
+                                                {
+                                                    restore_cmds!();
+                                                    self.drain_other_read_diags();
+                                                }
+                                                pumped += 2;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    st.if_stack.push(IfFrame {
+                                        entry_pc: cmd_pc,
+                                        end_pc,
+                                        base_a: st.base_a,
+                                        loop_depth: st.loops.len(),
+                                    });
+                                    st.pc = to;
+                                    if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
+                                        restore_cmds!();
+                                        self.drain_other_read_diags();
+                                    }
+                                    pumped += 1;
+                                    continue;
+                                }
+                                Err(e) => {
+                                    st.pc = cmd_pc.wrapping_add(1);
+                                    st.if_stack.push(IfFrame {
+                                        entry_pc: cmd_pc,
+                                        end_pc,
+                                        base_a: st.base_a,
+                                        loop_depth: st.loops.len(),
+                                    });
+                                    restore_cmds!();
+                                    self.drain_other_read_diags();
+                                    let out = self.handle_step_error(&id, e);
+                                    if matches!(out, Ok(StepOutcome::Continue))
+                                        && self.pending_effects.is_empty()
+                                    {
+                                        pumped += 1;
+                                        continue;
+                                    }
+                                    task.pc = st.pc;
+                                    task.script_id = st.script_id;
+                                    if out.is_ok() {
+                                        self.exec_slot = Some((id, st));
+                                    }
+                                    return (pumped, Some(out));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                // Compact shared dispatch for `ELSE`/`LET`/`DECLARE`/`GOSUB`/`RETURN`/general cmds.
+                // Sharing a single post-dispatch outcome/error block keeps `pump_task` small so
+                // wasm/JIT register allocators keep the hot interpreter loop in registers.
+                let cmd_script = st.script_id;
+                let cmd_pc = cmd.pc;
+                self.cur_script = cmd_script;
+                self.cur_pc = cmd_pc;
+                self.cur_opcode = u16::from(cmd.opcode);
+                st.pc = st.pc.wrapping_add(1);
+                let res = match kind {
+                    crate::vm::handlers::HandlerKind::Else
+                        if cmd.windows.is_empty()
+                            || (cmd.windows.len() >= 3 && !st.if_stack.is_empty()) =>
+                    {
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        if cmd.windows.is_empty() || cmd.windows[0].payload.is_empty() {
+                            Ok(StepOutcome::Continue)
+                        } else {
+                            let end_pc = st.if_stack[st.if_stack.len() - 1].end_pc;
+                            let next = cmd.windows[1].rec.length;
+                            let to = if next != 0 { next } else { end_pc };
+                            self.eval_condition(&mut st, &cmd.windows[0]).map(|truthy| {
+                                if !truthy {
+                                    st.pc = to;
+                                }
+                                StepOutcome::Continue
+                            })
+                        }
+                    }
+                    crate::vm::handlers::HandlerKind::Let => {
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        self.op_let(&mut st, cmd)
+                    }
+                    crate::vm::handlers::HandlerKind::Declare => {
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        self.op_declare(&mut st, cmd)
+                    }
+                    crate::vm::handlers::HandlerKind::OtherGosub => {
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        self.other_op_gosub(&mut st, cmd)
+                    }
+                    crate::vm::handlers::HandlerKind::OtherReturn => {
+                        if let Some(hit) = self.command_hits.get_mut(cmd.opcode as usize) {
+                            *hit += 1;
+                        }
+                        self.other_op_return(&mut st, cmd)
+                    }
+                    _ => self.dispatch(&mut st, task, cmd),
+                };
+                match res {
+                    Ok(StepOutcome::Continue) => {
+                        if self.other.as_ref().is_some_and(|o| o.has_read_diags.get()) {
+                            restore_cmds!();
+                            self.cur_script = cmd_script;
+                            self.cur_pc = cmd_pc;
+                            self.drain_other_read_diags();
+                        }
+                        if !self.pending_effects.is_empty() {
+                            restore_cmds!();
+                            task.pc = st.pc;
+                            task.script_id = st.script_id;
+                            self.exec_slot = Some((id, st));
+                            return (pumped, Some(Ok(StepOutcome::Continue)));
+                        }
+                        pumped += 1;
+                        continue;
+                    }
+                    Err(e) => {
+                        restore_cmds!();
+                        self.cur_script = cmd_script;
+                        self.cur_pc = cmd_pc;
+                        self.drain_other_read_diags();
+                        let out = self.handle_step_error(&id, e);
+                        if matches!(out, Ok(StepOutcome::Continue))
+                            && self.pending_effects.is_empty()
+                        {
+                            pumped += 1;
+                            continue;
+                        }
+                        task.pc = st.pc;
+                        task.script_id = st.script_id;
+                        if out.is_ok() {
+                            self.exec_slot = Some((id, st));
+                        }
+                        return (pumped, Some(out));
+                    }
+                    Ok(other) => {
+                        restore_cmds!();
+                        self.cur_script = cmd_script;
+                        self.cur_pc = cmd_pc;
+                        task.pc = st.pc;
+                        task.script_id = st.script_id;
+                        let out = self.finish_step_result(id, st, task, Ok(other));
+                        return (pumped, Some(out));
+                    }
+                }
+            }
+            restore_cmds!();
+            let res = self.step_one(&mut st, task);
+            match res {
+                Ok(StepOutcome::Continue) => {
+                    if !self.pending_effects.is_empty() {
+                        task.pc = st.pc;
+                        task.script_id = st.script_id;
+                        self.exec_slot = Some((id, st));
+                        return (pumped, Some(Ok(StepOutcome::Continue)));
+                    }
+                    pumped += 1;
+                }
+                Err(e) => {
+                    let out = self.handle_step_error(&id, e);
+                    if matches!(out, Ok(StepOutcome::Continue)) && self.pending_effects.is_empty() {
+                        pumped += 1;
+                        continue;
+                    }
+                    task.pc = st.pc;
+                    task.script_id = st.script_id;
+                    if out.is_ok() {
+                        self.exec_slot = Some((id, st));
+                    }
+                    return (pumped, Some(out));
+                }
+                Ok(other) => {
+                    task.pc = st.pc;
+                    task.script_id = st.script_id;
+                    let out = self.finish_step_result(id, st, task, Ok(other));
+                    return (pumped, Some(out));
                 }
             }
         }
@@ -3552,6 +4175,69 @@ impl TaskExecutor for Vm {
 }
 
 impl Vm {
+    fn handle_step_error(&mut self, id: &str, e: VmError) -> Result<StepOutcome, String> {
+        let (VmError::Fatal(d) | VmError::Diag(d)) = &e;
+        let code = d.code.to_string();
+        let detail = d.detail.clone();
+        let recoverable = matches!(
+            d.severity,
+            yu_log::Severity::Unimplemented | yu_log::Severity::Recoverable
+        );
+        if matches!(d.severity, yu_log::Severity::Unimplemented) {
+            let name = self.current_cmd_name().unwrap_or_default();
+            self.note_unimplemented(&name);
+        }
+        let positioned = self.locate(d.clone());
+        self.events.push(VmEvent::Diag {
+            frame: self.frame,
+            code,
+            detail,
+        });
+        self.emit_diag(positioned);
+        if recoverable {
+            Ok(StepOutcome::Continue)
+        } else {
+            self.events.push(VmEvent::TaskFinish {
+                frame: self.frame,
+                id: id.to_string(),
+            });
+            Err(e.to_string())
+        }
+    }
+
+    fn finish_step_result(
+        &mut self,
+        id: String,
+        st: Box<ExecState>,
+        task: &mut TaskNode,
+        res: Result<StepOutcome, VmError>,
+    ) -> Result<StepOutcome, String> {
+        task.pc = st.pc;
+        task.script_id = st.script_id;
+        match res {
+            Ok(out) => {
+                let finishing =
+                    matches!(out, StepOutcome::Finish | StepOutcome::ExitProgram { .. });
+                if !finishing {
+                    self.exec_slot = Some((id, st));
+                } else {
+                    self.emit(VmEvent::TaskFinish {
+                        frame: self.frame,
+                        id: id.clone(),
+                    });
+                }
+                Ok(out)
+            }
+            Err(e) => {
+                let out = self.handle_step_error(&id, e);
+                if out.is_ok() {
+                    self.exec_slot = Some((id, st));
+                }
+                out
+            }
+        }
+    }
+
     fn step_one(
         &mut self,
         st: &mut ExecState,
@@ -3560,40 +4246,32 @@ impl Vm {
         // pc 越界 = 脚本尾(引擎:任务体走完)。
         let cmd = self.cached_cmd(st)?;
         // 诊断定位:记住「当前正在执行的命令」(R11)。命令名只存 Rc
-        // (取指缓存已有),不逐条复制字符串;任务名只在任务切换时重写。
+        // (取指缓存已有),不逐条复制字符串;任务名已由 `pump_task` 在入口同步。
         self.cur_script = st.script_id;
         self.cur_pc = cmd.pc;
-        if self.cur_task_seq != task.seq {
-            self.cur_task_seq = task.seq;
-            self.cur_task.clear();
-            self.cur_task.push_str(&task.id);
-        }
+        self.cur_opcode = u16::from(cmd.opcode);
         // 取指后先自增(引擎 §3.2b:先取后加;处理体写 pc 即跳转)。
         st.pc = st.pc.wrapping_add(1);
-        // 可选耗时采样:只包住 dispatch(取指/缓存命中是固定成本)。
-        // 关闭时只多一次 bool 判断。
-        // 抽样计时(1/32):`Instant::now()` 本身 ~20–25ns × 2,逐条计时会把
-        // 采样器开销算进命令成本;命中数仍逐条累加(数组自增,便宜)。
+        if !self.prof_commands {
+            let out = self.dispatch(st, task, &cmd);
+            self.drain_other_read_diags();
+            return out;
+        }
         let rate = self.prof_sample;
-        let sample = self.prof_commands && self.prof_calls % rate == 0;
+        let sample = self.prof_calls % rate == 0;
         self.prof_calls = self.prof_calls.wrapping_add(1);
         let opcode = cmd.opcode as usize;
-        if self.prof_commands {
-            if let Some(slot) = self.prof_hits.get_mut(opcode) {
-                *slot = slot.saturating_add(1);
-            }
-            if sample {
-                *self
-                    .prof_sites
-                    .entry((cmd.opcode, st.script_id, cmd.pc))
-                    .or_insert(0) += 1;
-            }
+        if let Some(slot) = self.prof_hits.get_mut(opcode) {
+            *slot = slot.saturating_add(1);
+        }
+        if sample {
+            *self
+                .prof_sites
+                .entry((cmd.opcode, st.script_id, cmd.pc))
+                .or_insert(0) += 1;
         }
         let profile_started = sample.then(Instant::now);
         let out = self.dispatch(st, task, &cmd);
-        // v555 独立运行面的 `_STR`/`_INT` 读路径只有 `&Vm`,读侧把
-        // 未声明/错型/非字符串系统变量等静默回退先入队;命令结束后
-        // 统一带 script/pc 发出(否则这些差异完全没有痕迹)。
         self.drain_other_read_diags();
         if let Some(started) = profile_started {
             let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -3606,9 +4284,24 @@ impl Vm {
 
     /// 取一条命令的缓存视图。脚本装载后 `(script_id, pc)` 的命令字节不变,
     /// 窗口载荷只复制一次;之后每次执行只做一次 `Rc` 克隆。
+    #[inline]
     fn cached_cmd(&mut self, st: &ExecState) -> Result<Rc<Cmd>, Diag> {
         let script = st.script_id as usize;
         let pc = st.pc as usize;
+        if let Some(hit) = self
+            .cmd_cache
+            .get(script)
+            .and_then(|s| s.get(pc))
+            .and_then(Option::as_ref)
+        {
+            return Ok(Rc::clone(hit));
+        }
+        self.cached_cmd_miss(st, script, pc)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cached_cmd_miss(&mut self, st: &ExecState, script: usize, pc: usize) -> Result<Rc<Cmd>, Diag> {
         if script >= CMD_CACHE_SCRIPT_MAX || pc >= CMD_CACHE_PC_MAX {
             // 畸形输入:不建巨型缓存,交给 fill_cmd 的边界检查报错。
             let mut cmd = Cmd::default();
@@ -3620,9 +4313,6 @@ impl Vm {
         }
         if self.cmd_cache[script].len() <= pc {
             self.cmd_cache[script].resize_with(pc + 1, || None);
-        }
-        if let Some(hit) = self.cmd_cache[script].get(pc).and_then(Option::as_ref) {
-            return Ok(Rc::clone(hit));
         }
         let mut cmd = Cmd::default();
         self.fill_cmd(st, &mut cmd)?;
@@ -3808,7 +4498,7 @@ mod tests {
 
     #[test]
     fn host_clock_advances_with_wall_time() {
-        let anchor = std::time::Instant::now() - std::time::Duration::from_millis(50);
+        let anchor = yu_log::clock::Instant::now() - std::time::Duration::from_millis(50);
         let clock = HostClock::new(anchor, 1_000);
         let now = clock.now_ms();
         assert!(
@@ -3857,5 +4547,47 @@ mod tests {
             Some(252)
         );
         assert_eq!(int_immediate(&ins(0x4d, vec![0x22])), None);
+    }
+
+    #[test]
+    fn apply_scriptpos_clears_stale_other_frames_and_aligns_depth() {
+        let mut st = ExecState::new(0, 0);
+        let mut stale = crate::other::gosub::GosubFrame::default();
+        stale.args_int[0] = 999;
+        stale.arg_int_mask = 1;
+        st.other_frames = vec![stale.clone(), stale.clone(), stale];
+
+        // Restoring a top-level position clears stale other_frames completely.
+        let sp_flat = crate::scriptpos::ScriptPos {
+            pc: 10,
+            ..Default::default()
+        };
+        Vm::apply_scriptpos(&mut st, sp_flat, 2);
+        assert_eq!(st.frames.len(), 1);
+        assert!(st.other_frames.is_empty());
+
+        // Restoring a nested gosub stack aligns other_frames depth with frames and zeros slots.
+        let sp_nested = crate::scriptpos::ScriptPos {
+            pc: 20,
+            gosub_entries: vec![
+                crate::scriptpos::GosubEntry {
+                    return_script: 1,
+                    return_pc: 5,
+                    if_depth: 0,
+                    loop_depth: 0,
+                },
+                crate::scriptpos::GosubEntry {
+                    return_script: 2,
+                    return_pc: 15,
+                    if_depth: 0,
+                    loop_depth: 0,
+                },
+            ],
+            ..Default::default()
+        };
+        Vm::apply_scriptpos(&mut st, sp_nested, 2);
+        assert_eq!(st.frames.len(), 3);
+        assert_eq!(st.other_frames.len(), 3);
+        assert_eq!(st.other_frames.last().unwrap().get_arg_int(0), 0);
     }
 }

@@ -61,29 +61,62 @@ pub fn apply_rect_paint(
     let x1 = x1 as u32;
     let y1 = y1 as u32;
     let set = set as u32;
+    let stride = texture.width as usize * 4;
+    let row_x0 = x0 as usize * 4;
+    let row_x1 = (x1 as usize + 1) * 4;
 
-    for y in y0..=y1 {
-        let row = (y as usize) * (texture.width as usize) * 4;
-        for x in x0..=x1 {
-            let i = row + (x as usize) * 4;
-            match mode {
-                1 => {
-                    // (SET & 0xFFFFFF) | 0xFF000000 -> RGBA
-                    texture.rgba[i] = ((set >> 16) & 0xFF) as u8;
-                    texture.rgba[i + 1] = ((set >> 8) & 0xFF) as u8;
-                    texture.rgba[i + 2] = (set & 0xFF) as u8;
-                    texture.rgba[i + 3] = 0xFF;
+    match mode {
+        1 => {
+            // (SET & 0xFFFFFF) | 0xFF000000 -> RGBA
+            let px = [
+                ((set >> 16) & 0xFF) as u8,
+                ((set >> 8) & 0xFF) as u8,
+                (set & 0xFF) as u8,
+                0xFF,
+            ];
+            if x0 == 0 && x1 + 1 == texture.width {
+                let start = y0 as usize * stride;
+                let end = (y1 as usize + 1) * stride;
+                yu_render_core::fill_rgba_pattern(&mut texture.rgba[start..end], px);
+            } else {
+                for y in y0..=y1 {
+                    let row = y as usize * stride;
+                    yu_render_core::fill_rgba_pattern(
+                        &mut texture.rgba[row + row_x0..row + row_x1],
+                        px,
+                    );
                 }
-                2 => {
-                    // 只写 alpha;RGB 保持。
-                    texture.rgba[i + 3] = (set & 0xFF) as u8;
+            }
+        }
+        2 => {
+            // 只写 alpha;RGB 保持。
+            let a = (set & 0xFF) as u8;
+            for y in y0..=y1 {
+                let row = y as usize * stride;
+                for px in texture.rgba[row + row_x0..row + row_x1].chunks_exact_mut(4) {
+                    px[3] = a;
                 }
-                _ => {
-                    // 整个 0xAARRGGBB -> RGBA
-                    texture.rgba[i] = ((set >> 16) & 0xFF) as u8;
-                    texture.rgba[i + 1] = ((set >> 8) & 0xFF) as u8;
-                    texture.rgba[i + 2] = (set & 0xFF) as u8;
-                    texture.rgba[i + 3] = ((set >> 24) & 0xFF) as u8;
+            }
+        }
+        _ => {
+            // 整个 0xAARRGGBB -> RGBA
+            let px = [
+                ((set >> 16) & 0xFF) as u8,
+                ((set >> 8) & 0xFF) as u8,
+                (set & 0xFF) as u8,
+                ((set >> 24) & 0xFF) as u8,
+            ];
+            if x0 == 0 && x1 + 1 == texture.width {
+                let start = y0 as usize * stride;
+                let end = (y1 as usize + 1) * stride;
+                yu_render_core::fill_rgba_pattern(&mut texture.rgba[start..end], px);
+            } else {
+                for y in y0..=y1 {
+                    let row = y as usize * stride;
+                    yu_render_core::fill_rgba_pattern(
+                        &mut texture.rgba[row + row_x0..row + row_x1],
+                        px,
+                    );
                 }
             }
         }
@@ -265,20 +298,26 @@ pub fn apply_resize(
         return Err("gfx.imageop.resize.too_large");
     }
     let mut out = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
-    // 原图左上角落到 (x, y);负值时按引擎的裁剪语义只拷可见部分。
-    for sy in 0..texture.height as i64 {
-        let dy = sy + y;
-        if dy < 0 || dy >= i64::from(new_h) {
-            continue;
-        }
-        for sx in 0..texture.width as i64 {
-            let dx = sx + x;
-            if dx < 0 || dx >= i64::from(new_w) {
-                continue;
-            }
-            let si = ((sy as usize) * (texture.width as usize) + sx as usize) * 4;
-            let di = ((dy as usize) * (new_w as usize) + dx as usize) * 4;
-            out[di..di + 4].copy_from_slice(&texture.rgba[si..si + 4]);
+    // 原图左上角落到 (x, y);负值时按引擎的裁剪语义只拷可见部分(按行批量拷贝)。
+    let src_w = i64::from(texture.width);
+    let src_h = i64::from(texture.height);
+    let new_w_i = i64::from(new_w);
+    let new_h_i = i64::from(new_h);
+    let sy_start = (-y).max(0).min(src_h);
+    let sy_end = (new_h_i - y).max(0).min(src_h);
+    let sx_start = (-x).max(0).min(src_w);
+    let sx_end = (new_w_i - x).max(0).min(src_w);
+    if sx_end > sx_start && sy_end > sy_start {
+        let copy_bytes = (sx_end - sx_start) as usize * 4;
+        let src_stride = texture.width as usize * 4;
+        let dst_stride = new_w as usize * 4;
+        let src_x_off = sx_start as usize * 4;
+        let dst_x_off = (sx_start + x) as usize * 4;
+        for sy in sy_start..sy_end {
+            let dy = (sy + y) as usize;
+            let si = sy as usize * src_stride + src_x_off;
+            let di = dy * dst_stride + dst_x_off;
+            out[di..di + copy_bytes].copy_from_slice(&texture.rgba[si..si + copy_bytes]);
         }
     }
     texture.width = new_w;
@@ -376,41 +415,66 @@ pub fn apply_meido(texture: &mut Texture, set: i64) {
 ///
 /// 尺寸取 `to` 的尺寸(新图),`from` 越界按透明;这与引擎「遷移途中画像」的
 /// 用途一致(新图决定画布,旧图按同点采样)。
-/// 一行里「不全为零」的列跨度(`(usize::MAX, 0)` = 整行全零)。
-///
-/// `blend_transition` 的输出缓冲是**新建的零面**:两个源在该像素都为零时,
-/// 融合结果 `(0*inv + 0*f)/256 = 0` 与零面一致 ⇒ 整段可以跳过不写。
-/// 精灵缓冲(2048²)里大部分行/列是全零,旧实现逐像素走完全图。
-fn row_span_rgba(row: &[u8], width: usize) -> (usize, usize) {
-    let mut first = usize::MAX;
-    let mut last = 0usize;
-    for (x, px) in row.chunks_exact(4).take(width).enumerate() {
-        if px != [0, 0, 0, 0] {
-            if first == usize::MAX {
-                first = x;
-            }
-            last = x;
-        }
-    }
-    (first, last)
-}
-
 /// 一行里 alpha 非零的列跨度(`(usize::MAX, 0)` = 整行透明)。
 ///
 /// `MERGE`/`MERGE2` 在 `au == 0` 时是恒等变换(见 [`apply_merge`]),整行
 /// 透明就完全不用读目标行、也不用写。
 pub fn alpha_span(row: &[u8], width: usize) -> (usize, usize) {
-    let mut first = usize::MAX;
-    let mut last = 0usize;
-    for (x, px) in row.chunks_exact(4).take(width).enumerate() {
-        if px[3] != 0 {
-            if first == usize::MAX {
-                first = x;
+    let bytes = &row[..(width * 4).min(row.len())];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u32x4, u32x4_splat, v128_and, v128_any_true};
+        let mask = u32x4_splat(0xFF00_0000);
+        let (chunks, rem) = bytes.as_chunks::<16>();
+        let mut first = usize::MAX;
+        let mut last = 0usize;
+        for (ci, c) in chunks.iter().enumerate() {
+            let v = u32x4(
+                u32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
+                u32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+                u32::from_ne_bytes([c[8], c[9], c[10], c[11]]),
+                u32::from_ne_bytes([c[12], c[13], c[14], c[15]]),
+            );
+            if !v128_any_true(v128_and(v, mask)) {
+                continue;
             }
-            last = x;
+            let base = ci * 4;
+            for k in 0..4 {
+                if c[k * 4 + 3] != 0 {
+                    let x = base + k;
+                    if first == usize::MAX {
+                        first = x;
+                    }
+                    last = x;
+                }
+            }
         }
+        let base = chunks.len() * 4;
+        for (k, px) in rem.chunks_exact(4).enumerate() {
+            if px[3] != 0 {
+                let x = base + k;
+                if first == usize::MAX {
+                    first = x;
+                }
+                last = x;
+            }
+        }
+        return (first, last);
     }
-    (first, last)
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut first = usize::MAX;
+        let mut last = 0usize;
+        for (x, px) in bytes.chunks_exact(4).enumerate() {
+            if px[3] != 0 {
+                if first == usize::MAX {
+                    first = x;
+                }
+                last = x;
+            }
+        }
+        (first, last)
+    }
 }
 
 /// 单通道线性插值,**按 alpha 加权**(预乘语义)。
@@ -430,45 +494,81 @@ pub fn alpha_span(row: &[u8], width: usize) -> (usize, usize) {
 ///
 /// **两源都不透明时退化为普通逐通道插值**,与官方 SSE 内核(`0x402d7c`)
 /// 的 `a + (b-a)*k/65536` 完全一致;只在半透明/透明区域修正。
-#[inline]
+#[inline(always)]
 fn lerp_weighted(from: [u8; 4], to: [u8; 4], weight: u32) -> [u8; 4] {
+    let inv = 256 - weight;
+    let fa = from[3];
+    let ta = to[3];
+    if fa == 255 && ta == 255 {
+        return [
+            ((u32::from(from[0]) * inv + u32::from(to[0]) * weight + 128) >> 8) as u8,
+            ((u32::from(from[1]) * inv + u32::from(to[1]) * weight + 128) >> 8) as u8,
+            ((u32::from(from[2]) * inv + u32::from(to[2]) * weight + 128) >> 8) as u8,
+            255,
+        ];
+    }
+    if fa == 0 {
+        if ta == 0 || weight == 0 {
+            return [0, 0, 0, 0];
+        }
+        return [
+            to[0],
+            to[1],
+            to[2],
+            ((u32::from(ta) * weight + 128) >> 8).min(255) as u8,
+        ];
+    }
+    if ta == 0 {
+        if inv == 0 {
+            return [0, 0, 0, 0];
+        }
+        return [
+            from[0],
+            from[1],
+            from[2],
+            ((u32::from(fa) * inv + 128) >> 8).min(255) as u8,
+        ];
+    }
     // 权重是 16.16 定点: from 用 (256-k)/256, to 用 k/256。
-    let wf = u32::from(from[3]) * (256 - weight);
-    let wt = u32::from(to[3]) * weight;
+    let wf = u32::from(fa) * inv;
+    let wt = u32::from(ta) * weight;
     let den = wf + wt;
     if den == 0 {
         return [0, 0, 0, 0];
     }
-    let mut out = [0u8; 4];
-    for c in 0..3 {
-        let num = u32::from(from[c]) * wf + u32::from(to[c]) * wt;
-        // +den/2 四舍五入(与官方 PADDUSW 的舍入口径同阶)。
-        out[c] = ((num + den / 2) / den).min(255) as u8;
-    }
-    out[3] = ((den + 128) >> 8).min(255) as u8;
-    out
+    let half = den >> 1;
+    [
+        ((u32::from(from[0]) * wf + u32::from(to[0]) * wt + half) / den).min(255) as u8,
+        ((u32::from(from[1]) * wf + u32::from(to[1]) * wt + half) / den).min(255) as u8,
+        ((u32::from(from[2]) * wf + u32::from(to[2]) * wt + half) / den).min(255) as u8,
+        ((den + 128) >> 8).min(255) as u8,
+    ]
 }
 
-/// 双源线性过渡:按 `to` 尺寸逐像素加权混合两个源。
-///
-/// 输出是 `to` 尺寸的新零面;两个源在该像素都为零时结果本就是零,因此
-/// **按行求非零跨度,只写该跨度**(`row_span_rgba`)。这一步把「立绘淡入」
-/// 这种 2048² 缓冲 + 局部内容的逐帧全图混合,从 `O(缓冲)` 降到 `O(内容)`
-/// (实测单帧 15–52ms → 个位数;输出逐位不变)。
 pub fn blend_transition(from: &Texture, to: &Texture, blend: i64) -> Texture {
-    // 官方 `CGACT[TRANSITION]` 执行体 `FUN_0043bad0`(0.495, sha256 4f5eefa3…):
-    //
-    // ```c
-    // iVar6 = 0xff;                                  // 默认 255
-    // if (SET < 0x100) { iVar6 = SET; }               // SET <= 255 时取 SET
-    // ... 传给混合内核的是 iVar6 + 1                  // 即 SET+1,或 256
-    // ```
-    //
-    // 所以**权重是 `SET+1`,范围 [1, 256]**,永远不为 0。旧实现直接用
-    // `clamp(SET, 0, 256)`,在 `SET=0` 时是全旧图、且整体权重偏小 1/256 ——
-    // 淡变首帧因此比官方「更硬」,和现场观察的「过渡形态不一致」吻合。
+    blend_transition_rgba(
+        from.width,
+        from.height,
+        &from.rgba,
+        to.width,
+        to.height,
+        &to.rgba,
+        blend,
+    )
+}
+
+/// Zero-copy slice variant of [`blend_transition`] for read-only source images.
+pub fn blend_transition_rgba(
+    from_w: u32,
+    from_h: u32,
+    from_rgba: &[u8],
+    to_w: u32,
+    to_h: u32,
+    to_rgba: &[u8],
+    blend: i64,
+) -> Texture {
     let f = (blend.clamp(0, 255) as u32) + 1;
-    let (w, h) = (to.width, to.height);
+    let (w, h) = (to_w, to_h);
     if w == 0 || h == 0 {
         return Texture {
             width: w,
@@ -478,22 +578,54 @@ pub fn blend_transition(from: &Texture, to: &Texture, blend: i64) -> Texture {
     }
     let ww = w as usize;
     let mut out = vec![0u8; ww * (h as usize) * 4];
-    let fw = from.width as usize;
-    let fh = from.height as usize;
+    // Fast path: f == 256 (blend >= 255) -> output depends solely on `to_rgba`
+    // (copy pixels with alpha != 0, keep [0,0,0,0] where alpha == 0).
+    if f == 256 {
+        let len = out.len().min(to_rgba.len());
+        let (o_chunks, o_rem) = out[..len].as_chunks_mut::<16>();
+        let (t_chunks, t_rem) = to_rgba[..len].as_chunks::<16>();
+        for (d16, t16) in o_chunks.iter_mut().zip(t_chunks.iter()) {
+            let a_or = t16[3] | t16[7] | t16[11] | t16[15];
+            if a_or == 0 {
+                continue;
+            }
+            if t16[3] != 0 && t16[7] != 0 && t16[11] != 0 && t16[15] != 0 {
+                *d16 = *t16;
+            } else {
+                for k in 0..4 {
+                    let off = k * 4;
+                    if t16[off + 3] != 0 {
+                        d16[off..off + 4].copy_from_slice(&t16[off..off + 4]);
+                    }
+                }
+            }
+        }
+        for (d, t) in o_rem.chunks_exact_mut(4).zip(t_rem.chunks_exact(4)) {
+            if t[3] != 0 {
+                d.copy_from_slice(t);
+            }
+        }
+        return Texture {
+            width: w,
+            height: h,
+            rgba: out,
+        };
+    }
+    let fw = from_w as usize;
+    let fh = from_h as usize;
     let overlap = fw.min(ww);
     for y in 0..h as usize {
-        let Some(to_row) = to.rgba.get(y * ww * 4..(y + 1) * ww * 4) else {
-            // 短缓冲(畸形输入):其余行保持零面,与旧实现 `unwrap_or(0)` 同义。
+        let Some(to_row) = to_rgba.get(y * ww * 4..(y + 1) * ww * 4) else {
             break;
         };
         let from_row = if y < fh {
-            from.rgba.get(y * fw * 4..y * fw * 4 + overlap * 4)
+            from_rgba.get(y * fw * 4..y * fw * 4 + overlap * 4)
         } else {
             None
         };
-        let (mut x0, mut x1) = row_span_rgba(to_row, ww);
+        let (mut x0, mut x1) = alpha_span(to_row, ww);
         if let Some(from_row) = from_row {
-            let (fx0, fx1) = row_span_rgba(from_row, overlap);
+            let (fx0, fx1) = alpha_span(from_row, overlap);
             x0 = x0.min(fx0);
             x1 = x1.max(fx1);
         }
@@ -503,29 +635,131 @@ pub fn blend_transition(from: &Texture, to: &Texture, blend: i64) -> Texture {
         let x1 = x1.min(ww - 1);
         let out_row = &mut out[y * ww * 4 + x0 * 4..y * ww * 4 + (x1 + 1) * 4];
         let to_span = &to_row[x0 * 4..(x1 + 1) * 4];
-        // `from` 可能比 `to` 窄:取与跨度相交的那一段,越界部分按透明(0)。
         let from_span: Option<&[u8]> = from_row.and_then(|row| {
             let start = (x0 * 4).min(row.len());
             let end = ((x1 + 1) * 4).min(row.len());
             (start < end).then(|| &row[start..end])
         });
-        for (i, dst) in out_row.chunks_exact_mut(4).enumerate() {
-            let base = i * 4;
-            // 两源各自取 4 通道后**整体**加权插值:RGB 只按有效 alpha 贡献,
-            // 避免「纯白全透明」像素(`RECTPAINT2` 遗留 / 纹理池复用)把画面
-            // 提亮 —— 逐通道独立插值是「越淡越亮」的根因。
-            let mut px_to = [0u8; 4];
-            let mut px_from = [0u8; 4];
-            for c in 0..4 {
-                if base + c < to_span.len() {
-                    px_to[c] = to_span[base + c];
+        if let Some(f_span) = from_span {
+            let common = (out_row.len().min(to_span.len()).min(f_span.len())) / 4;
+            let common_bytes = common * 4;
+            let (out_chunks, out_rem) = out_row[..common_bytes].as_chunks_mut::<16>();
+            let (from_chunks, from_rem) = f_span[..common_bytes].as_chunks::<16>();
+            let (to_chunks, to_rem) = to_span[..common_bytes].as_chunks::<16>();
+            for ((d16, f16), t16) in out_chunks
+                .iter_mut()
+                .zip(from_chunks.iter())
+                .zip(to_chunks.iter())
+            {
+                if (f16[3] | f16[7] | f16[11] | f16[15] | t16[3] | t16[7] | t16[11] | t16[15])
+                    == 0
+                {
+                    continue;
                 }
-                px_from[c] = match from_span {
-                    Some(span) if base + c < span.len() => span[base + c],
-                    _ => 0,
-                };
+                if f16 == t16 && f16[3] != 0 && f16[7] != 0 && f16[11] != 0 && f16[15] != 0 {
+                    *d16 = *f16;
+                    continue;
+                }
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                if (f16[3] & f16[7] & f16[11] & f16[15] & t16[3] & t16[7] & t16[11] & t16[15])
+                    == 255
+                {
+                    use core::arch::wasm32::{
+                        i16x8_add, i16x8_extend_high_u8x16, i16x8_extend_low_u8x16, i16x8_mul,
+                        i16x8_splat, u16x8_shr, u32x4, u32x4_extract_lane, u32x4_splat,
+                        u8x16_narrow_i16x8, v128_or,
+                    };
+                    let fv = u32x4(
+                        u32::from_ne_bytes([f16[0], f16[1], f16[2], f16[3]]),
+                        u32::from_ne_bytes([f16[4], f16[5], f16[6], f16[7]]),
+                        u32::from_ne_bytes([f16[8], f16[9], f16[10], f16[11]]),
+                        u32::from_ne_bytes([f16[12], f16[13], f16[14], f16[15]]),
+                    );
+                    let tv = u32x4(
+                        u32::from_ne_bytes([t16[0], t16[1], t16[2], t16[3]]),
+                        u32::from_ne_bytes([t16[4], t16[5], t16[6], t16[7]]),
+                        u32::from_ne_bytes([t16[8], t16[9], t16[10], t16[11]]),
+                        u32::from_ne_bytes([t16[12], t16[13], t16[14], t16[15]]),
+                    );
+                    let inv_v = i16x8_splat((256 - f) as i16);
+                    let w_v = i16x8_splat(f as i16);
+                    let c128 = i16x8_splat(128);
+                    let lo = u16x8_shr(
+                        i16x8_add(
+                            i16x8_add(
+                                i16x8_mul(i16x8_extend_low_u8x16(fv), inv_v),
+                                i16x8_mul(i16x8_extend_low_u8x16(tv), w_v),
+                            ),
+                            c128,
+                        ),
+                        8,
+                    );
+                    let hi = u16x8_shr(
+                        i16x8_add(
+                            i16x8_add(
+                                i16x8_mul(i16x8_extend_high_u8x16(fv), inv_v),
+                                i16x8_mul(i16x8_extend_high_u8x16(tv), w_v),
+                            ),
+                            c128,
+                        ),
+                        8,
+                    );
+                    let out_v = v128_or(u8x16_narrow_i16x8(lo, hi), u32x4_splat(0xFF00_0000));
+                    d16[0..4].copy_from_slice(&u32x4_extract_lane::<0>(out_v).to_ne_bytes());
+                    d16[4..8].copy_from_slice(&u32x4_extract_lane::<1>(out_v).to_ne_bytes());
+                    d16[8..12].copy_from_slice(&u32x4_extract_lane::<2>(out_v).to_ne_bytes());
+                    d16[12..16].copy_from_slice(&u32x4_extract_lane::<3>(out_v).to_ne_bytes());
+                    continue;
+                }
+                for k in 0..4 {
+                    let off = k * 4;
+                    let pf = [f16[off], f16[off + 1], f16[off + 2], f16[off + 3]];
+                    let pt = [t16[off], t16[off + 1], t16[off + 2], t16[off + 3]];
+                    if (pf[3] | pt[3]) == 0 {
+                        continue;
+                    }
+                    let px = if pf == pt {
+                        pf
+                    } else {
+                        lerp_weighted(pf, pt, f)
+                    };
+                    d16[off..off + 4].copy_from_slice(&px);
+                }
             }
-            dst.copy_from_slice(&lerp_weighted(px_from, px_to, f));
+            for ((d, pf), pt) in out_rem
+                .chunks_exact_mut(4)
+                .zip(from_rem.chunks_exact(4))
+                .zip(to_rem.chunks_exact(4))
+            {
+                if (pf[3] | pt[3]) == 0 {
+                    continue;
+                }
+                let pf4 = [pf[0], pf[1], pf[2], pf[3]];
+                let pt4 = [pt[0], pt[1], pt[2], pt[3]];
+                let px = if pf4 == pt4 {
+                    pf4
+                } else {
+                    lerp_weighted(pf4, pt4, f)
+                };
+                d.copy_from_slice(&px);
+            }
+            let (out_tail, _) = out_row[common_bytes..].as_chunks_mut::<4>();
+            let (to_tail, _) = to_span[common_bytes..].as_chunks::<4>();
+            for (d, &pt) in out_tail.iter_mut().zip(to_tail.iter()) {
+                if pt[3] == 0 {
+                    continue;
+                }
+                *d = lerp_weighted([0, 0, 0, 0], pt, f);
+            }
+        } else {
+            let (out_px, _) = out_row.as_chunks_mut::<4>();
+            let (to_px, _) = to_span.as_chunks::<4>();
+            for (d, &pt) in out_px.iter_mut().zip(to_px.iter()) {
+                if pt[3] == 0 {
+                    continue;
+                }
+                *d = lerp_weighted([0, 0, 0, 0], pt, f);
+            }
         }
     }
     Texture {
@@ -549,28 +783,56 @@ pub fn transition_into(
     dy: i64,
     blend: i64,
 ) -> Texture {
+    transition_into_rgba(
+        base,
+        from.width,
+        from.height,
+        &from.rgba,
+        to.width,
+        to.height,
+        &to.rgba,
+        dx,
+        dy,
+        blend,
+    )
+}
+
+/// Zero-copy slice variant of [`transition_into`].
+#[allow(clippy::too_many_arguments)]
+pub fn transition_into_rgba(
+    base: Texture,
+    from_w: u32,
+    from_h: u32,
+    from_rgba: &[u8],
+    to_w: u32,
+    to_h: u32,
+    to_rgba: &[u8],
+    dx: i64,
+    dy: i64,
+    blend: i64,
+) -> Texture {
     let dx = dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
     let dy = dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
     let mut out = base;
-    let (x_start, y_start, x_end, y_end, ux0, _uy0) = transition_rect(&out, from, dx, dy);
+    let (x_start, y_start, x_end, y_end, ux0, _uy0) = transition_rect_dims(out.width, out.height, from_w, from_h, dx, dy);
     if x_start >= x_end || y_start >= y_end {
         return out;
     }
     let k = (blend.clamp(0, 255) as u32) + 1;
-    let (tw, th) = (to.width as i64, to.height as i64);
+    let (tw, th) = (to_w as i64, to_h as i64);
     let out_stride = out.width as usize * 4;
-    let from_stride = from.width as usize * 4;
-    let to_stride = to.width as usize * 4;
+    let from_stride = from_w as usize * 4;
+    let to_stride = to_w as usize * 4;
     for ty in y_start..y_end {
         let sy = (ty - dy) as usize;
         let fx0 = ux0;
-        let from_row = &from.rgba[sy * from_stride + fx0 * 4..][..(x_end - x_start) as usize * 4];
+        let from_row = &from_rgba[sy * from_stride + fx0 * 4..][..(x_end - x_start) as usize * 4];
         for i in 0..(x_end - x_start) as usize {
             let sx = fx0 as i64 + i as i64;
             let mut px_to = [0u8; 4];
             if sx < tw && (sy as i64) < th {
                 let ti = sy * to_stride + (sx as usize) * 4;
-                px_to.copy_from_slice(&to.rgba[ti..ti + 4]);
+                px_to.copy_from_slice(&to_rgba[ti..ti + 4]);
             }
             let fi = i * 4;
             let mut px_from = [0u8; 4];
@@ -603,38 +865,75 @@ pub fn transition2_into(
     set: i64,
     set2: i64,
 ) -> Texture {
+    transition2_into_rgba(
+        base,
+        from.width,
+        from.height,
+        &from.rgba,
+        to.width,
+        to.height,
+        &to.rgba,
+        mask.width,
+        mask.height,
+        &mask.rgba,
+        dx,
+        dy,
+        set,
+        set2,
+    )
+}
+
+/// Zero-copy slice variant of [`transition2_into`].
+#[allow(clippy::too_many_arguments)]
+pub fn transition2_into_rgba(
+    base: Texture,
+    from_w: u32,
+    from_h: u32,
+    from_rgba: &[u8],
+    to_w: u32,
+    to_h: u32,
+    to_rgba: &[u8],
+    mask_w: u32,
+    mask_h: u32,
+    mask_rgba: &[u8],
+    dx: i64,
+    dy: i64,
+    set: i64,
+    set2: i64,
+) -> Texture {
     let dx = dx.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
     let dy = dy.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
     let mut out = base;
-    let (x_start, y_start, x_end, y_end, ux0, _uy0) = transition_rect(&out, from, dx, dy);
+    let (x_start, y_start, x_end, y_end, ux0, _uy0) =
+        transition_rect_dims(out.width, out.height, from_w, from_h, dx, dy);
     if x_start >= x_end || y_start >= y_end {
         return out;
     }
     let set = set.clamp(0, 255);
     let out_stride = out.width as usize * 4;
-    let from_stride = from.width as usize * 4;
-    let to_stride = to.width as usize * 4;
-    let mask_stride = mask.width as usize * 4;
+    let from_stride = from_w as usize * 4;
+    let to_stride = to_w as usize * 4;
+    let mask_stride = mask_w as usize * 4;
     let table = transition2_weight_table(256 - set as i32, set2);
     let copy_from = set == 0;
     let copy_to = set >= 255;
     for ty in y_start..y_end {
         let sy = (ty - dy) as usize;
         let w = (x_end - x_start) as usize;
-        let frow = &from.rgba[sy * from_stride + ux0 * 4..][..w * 4];
+        let frow = &from_rgba[sy * from_stride + ux0 * 4..][..w * 4];
         // 官方按三源同尺寸读;尺寸不一致时源 B/遮罩越界按零,且必须按
         // **源坐标**判断,不能把 `ux0` 一段直接切进行缓冲(会读到下一行)。
-        let trow = if sy < to.height as usize && ux0 < to.width as usize {
+        let trow = if sy < to_h as usize && ux0 < to_w as usize {
             let start = sy * to_stride + ux0 * 4;
-            let avail = (to.width as usize - ux0) * 4;
-            Some(&to.rgba[start..start + avail.min(w * 4)])
+            let avail = (to_w as usize - ux0) * 4;
+            Some(&to_rgba[start..start + avail.min(w * 4)])
         } else {
             None
         };
-        let mrow = if sy < mask.height as usize && ux0 < mask.width as usize {
+        let mrow = if sy < mask_h as usize && ux0 < mask_w as usize {
             let start = sy * mask_stride + ux0 * 4;
-            let avail = (mask.width as usize - ux0) * 4;
-            Some(&mask.rgba[start..start + avail.min(w * 4)])
+            let avail = (mask_w as usize - ux0) * 4;
+            Some(&mask_rgba[start..start + avail.min(w * 4)])
         } else {
             None
         };
@@ -666,20 +965,22 @@ pub fn transition2_into(
 }
 
 /// 落点求交:返回目标矩形 `[x_start,x_end) × [y_start,y_end)` 与源起点。
-fn transition_rect(
-    base: &Texture,
-    from: &Texture,
+fn transition_rect_dims(
+    base_w: u32,
+    base_h: u32,
+    from_w: u32,
+    from_h: u32,
     dx: i64,
     dy: i64,
 ) -> (i64, i64, i64, i64, usize, usize) {
     let x_start = dx.max(0);
     let y_start = dy.max(0);
     let x_end = dx
-        .saturating_add(i64::from(from.width))
-        .min(i64::from(base.width));
+        .saturating_add(i64::from(from_w))
+        .min(i64::from(base_w));
     let y_end = dy
-        .saturating_add(i64::from(from.height))
-        .min(i64::from(base.height));
+        .saturating_add(i64::from(from_h))
+        .min(i64::from(base_h));
     let ux0 = (x_start - dx) as usize;
     let uy0 = (y_start - dy) as usize;
     (x_start, y_start, x_end.max(x_start), y_end.max(y_start), ux0, uy0)

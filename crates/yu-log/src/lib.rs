@@ -10,6 +10,7 @@
 //! 因果链(architecture §8 的契约),压缩它会迫使调用方到处装箱或丢上下文。
 #![allow(clippy::result_large_err)]
 
+pub mod clock;
 pub mod code;
 pub mod console;
 pub mod facade;

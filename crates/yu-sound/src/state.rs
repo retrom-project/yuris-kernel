@@ -1272,7 +1272,7 @@ impl SoundState {
         // 头部元数据(不整段解码)。OGG 走官方架构:ov_open + ov_time_total
         // 的等价物,只解析容器头与 granule(0.495 `0x422ab0` → `0x4806c5`,
         // 随后 `0x422c65` 只建 0.5s DirectSound 环,不解码)。
-        let load_started = std::time::Instant::now();
+        let load_started = yu_log::clock::Instant::now();
         let probe = meta::probe(&resolved, &bytes);
         match probe {
             Ok(header) if header.codec == Codec::Ogg && header.is_exact() => {
@@ -1331,7 +1331,7 @@ impl SoundState {
             );
             return;
         }
-        let started = std::time::Instant::now();
+        let started = yu_log::clock::Instant::now();
         match decode(&key, &bytes) {
             Ok(pcm) => {
                 let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1440,7 +1440,7 @@ impl SoundState {
     }
 
     fn prefetch_layers(&mut self) {
-        let started = std::time::Instant::now();
+        let started = yu_log::clock::Instant::now();
         for layer in self.layers.values() {
             if !layer.state.audible() || layer.paused {
                 continue;
@@ -1866,7 +1866,7 @@ fn div_round(num: i64, den: i64) -> i64 {
 /// `0x44fe3c/0x44ff58`）。`right` 时复现官方 16-bit `ptr+4`（下一帧左声道）
 /// 与 8-bit `ptr[1]`（同帧右采样）分支；单声道/格式不符/越界 ⇒ -1。
 fn pcm_data_sample(layer: &Layer, right: bool) -> (i64, u64) {
-    let started = std::time::Instant::now();
+    let started = yu_log::clock::Instant::now();
     let value = pcm_data_sample_inner(layer, right);
     (
         value,
@@ -2012,7 +2012,7 @@ fn load_candidates(file: &[u8], opus: bool) -> Vec<Vec<u8>> {
 
 /// 在单个层的流上按给定位置同步预取,返回耗时(微秒)。
 fn prefetch_stream(layer: &Layer, position_ms: i64) -> u64 {
-    let started = std::time::Instant::now();
+    let started = yu_log::clock::Instant::now();
     if let Some(stream) = layer.stream.borrow_mut().as_mut() {
         stream.prefetch(position_ms, LEAD_MS);
     }

@@ -148,6 +148,8 @@ struct Entry {
     bytes: usize,
     used: u64,
     inserted: u64,
+    /// Cached tight non-zero alpha bounding box & opacity flag (computed lazily on first render).
+    alpha_meta: Option<crate::surface::AlphaMeta>,
     /// 失败条目的问题摘要(首次失败时构造一次,之后 `Rc` 共享给本帧
     /// `issues`;旧实现每帧每失败项都克隆 key/code/detail)。
     issue: Option<std::rc::Rc<AssetIssue>>,
@@ -158,6 +160,7 @@ struct Entry {
 /// 读包仍在主线程(`DataSource` 不是 `Send`),worker 只负责 CPU 解码 ——
 /// 解码是 `preload` 耗时的绝对大头(见 `decode_with_image` 注释:实测 >95%)。
 /// 这样既不共享 VFS,也不改变任何一帧的像素。
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct PrefetchJob {
     key: Vec<u8>,
     resolved: Vec<u8>,
@@ -289,11 +292,17 @@ pub struct TextureStore {
 enum MovieSlot {
     /// 资产不存在(两种候选都没命中)。
     Missing,
-    /// 已解析并解混淆的容器。
+    /// 已解析并解混淆的整文件容器(用于内存/压缩包回退)。
     Ready {
         /// 命中的资产路径(诊断用)。
         path: Vec<u8>,
         container: std::rc::Rc<yu_format::ymv::DecryptedYmv>,
+    },
+    /// 按需范围读取索引(只读头部与三张表,每帧按区间读单帧 JPEG 避免开片卡顿)。
+    Indexed {
+        path: Vec<u8>,
+        lookup: LookupKey,
+        index: std::rc::Rc<yu_format::ymv::YmvIndex>,
     },
     /// 文件存在但不是合法 `YSMV`(诊断随槽位缓存,只报一次)。
     Broken {
@@ -375,32 +384,43 @@ impl TextureStore {
     }
 
     fn spawn_prefetch_worker(tuning: RenderTuning) -> std::io::Result<PrefetchWorker> {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<PrefetchJob>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<PrefetchDone>();
-        let handle = std::thread::Builder::new()
-            .name("yu-asset-prefetch".to_string())
-            .spawn(move || {
-                while let Ok(job) = job_rx.recv() {
-                    let result = std::panic::catch_unwind(|| decode_asset(&job.bytes, tuning))
-                        .unwrap_or_else(|_| Err("预取解码线程 panic".to_string()));
-                    if done_tx
-                        .send(PrefetchDone {
-                            key: job.key,
-                            resolved: job.resolved,
-                            result,
-                        })
-                        .is_err()
-                    {
-                        break;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tuning;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "background prefetch thread is unsupported on wasm32",
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (job_tx, job_rx) = std::sync::mpsc::channel::<PrefetchJob>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<PrefetchDone>();
+            let handle = std::thread::Builder::new()
+                .name("yu-asset-prefetch".to_string())
+                .spawn(move || {
+                    while let Ok(job) = job_rx.recv() {
+                        let result = std::panic::catch_unwind(|| decode_asset(&job.bytes, tuning))
+                            .unwrap_or_else(|_| Err("预取解码线程 panic".to_string()));
+                        if done_tx
+                            .send(PrefetchDone {
+                                key: job.key,
+                                resolved: job.resolved,
+                                result,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            })?;
-        Ok(PrefetchWorker {
-            jobs: Some(job_tx),
-            done: done_rx,
-            handle: Some(handle),
-            pending: FxHashSet::default(),
-        })
+                })?;
+            Ok(PrefetchWorker {
+                jobs: Some(job_tx),
+                done: done_rx,
+                handle: Some(handle),
+                pending: FxHashSet::default(),
+            })
+        }
     }
 
     /// 预取是否生效(`RenderTuning.prefetch` 且 worker 启动成功)。
@@ -635,6 +655,7 @@ impl TextureStore {
             bytes,
             used: self.clock,
             inserted: self.clock,
+            alpha_meta: None,
             issue: None,
         };
         if let Some(old) = self.cache.insert(key.clone(), entry) {
@@ -804,6 +825,31 @@ impl TextureStore {
         if entry.cached.result.is_ok() {
             let tex = entry.cached.result.as_ref().expect("checked above");
             return Ok(tex.as_ref());
+        }
+        let (diag, issue) = Self::failure_issue(entry, key);
+        self.issues.insert((key.to_vec(), diag.code.clone()), issue);
+        Err(diag)
+    }
+
+    /// Resolve an asset key together with its lazily cached [`crate::surface::AlphaMeta`].
+    pub fn resolve_with_meta(
+        &mut self,
+        key: &[u8],
+    ) -> Result<(&Texture, crate::surface::AlphaMeta), Diag> {
+        self.ensure(key)?;
+        let entry = Self::touched_entry(&mut self.cache, &mut self.clock, key);
+        if entry.cached.result.is_ok() {
+            let meta = match entry.alpha_meta {
+                Some(m) => m,
+                None => {
+                    let tex = entry.cached.result.as_ref().expect("checked above");
+                    let m = crate::surface::AlphaMeta::from_rgba(tex.width, tex.height, &tex.rgba);
+                    entry.alpha_meta = Some(m);
+                    m
+                }
+            };
+            let tex = entry.cached.result.as_ref().expect("checked above");
+            return Ok((tex.as_ref(), meta));
         }
         let (diag, issue) = Self::failure_issue(entry, key);
         self.issues.insert((key.to_vec(), diag.code.clone()), issue);
@@ -983,6 +1029,39 @@ impl TextureStore {
             .expect("movie_frame_keyed 只在该帧成功时返回 Ok"))
     }
 
+    /// Resolve a movie frame together with its lazily cached [`crate::surface::AlphaMeta`].
+    pub fn resolve_movie_with_meta(
+        &mut self,
+        asset: &[u8],
+        frame: u32,
+    ) -> Result<(&Texture, crate::surface::AlphaMeta), Diag> {
+        let key = movie_cache_key(asset, frame);
+        self.movie_frame_keyed(asset, frame, &key)?;
+        let entry = self
+            .cache
+            .get_mut(key.as_slice())
+            .expect("movie frame ensured above");
+        let meta = match entry.alpha_meta {
+            Some(m) => m,
+            None => {
+                let tex = entry
+                    .cached
+                    .result
+                    .as_ref()
+                    .expect("movie_frame_keyed 只在该帧成功时返回 Ok");
+                let m = crate::surface::AlphaMeta::from_rgba(tex.width, tex.height, &tex.rgba);
+                entry.alpha_meta = Some(m);
+                m
+            }
+        };
+        let tex = entry
+            .cached
+            .result
+            .as_ref()
+            .expect("movie_frame_keyed 只在该帧成功时返回 Ok");
+        Ok((tex.as_ref(), meta))
+    }
+
     /// 同 [`Self::resolve_movie`],返回共享句柄(`Rc` 克隆,O(1))。
     pub fn resolve_movie_shared(
         &mut self,
@@ -1070,10 +1149,40 @@ impl TextureStore {
             if !self.source.exists(&lookup) {
                 continue;
             }
+            if let Some(file_len) = self.source.file_len(&lookup) {
+                let Ok(header) = self
+                    .source
+                    .open_prefix(&lookup, yu_format::ymv::HEADER_BYTES)
+                else {
+                    continue;
+                };
+                slot = match yu_format::ymv::Ymv::parse_header(&header, &candidate).and_then(
+                    |info| {
+                        let need = yu_format::ymv::YmvIndex::tables_len(info, &candidate)?;
+                        let tables_buf = self
+                            .source
+                            .open_prefix(&lookup, need)
+                            .map_err(|d| d)?;
+                        yu_format::ymv::YmvIndex::parse_tables(&tables_buf, file_len, &candidate)
+                    },
+                ) {
+                    Ok(index) => MovieSlot::Indexed {
+                        path: candidate,
+                        lookup,
+                        index: std::rc::Rc::new(index),
+                    },
+                    Err(diag) => MovieSlot::Broken {
+                        path: candidate,
+                        code: diag.code.to_string(),
+                        detail: diag.detail.clone(),
+                    },
+                };
+                break;
+            }
             let Ok(bytes) = self.source.open(&lookup) else {
                 continue;
             };
-            slot = match yu_format::ymv::DecryptedYmv::parse(&bytes, &candidate) {
+            slot = match yu_format::ymv::DecryptedYmv::from_vec(bytes, &candidate) {
                 Ok(container) => MovieSlot::Ready {
                     path: candidate,
                     container: std::rc::Rc::new(container),
@@ -1164,7 +1273,7 @@ impl TextureStore {
 
     /// 解码并记账(VFS 读 + 图像解码;仅缓存未命中时调用)。
     fn load(&mut self, key: &[u8]) -> Cached {
-        let started = std::time::Instant::now();
+        let started = yu_log::clock::Instant::now();
         let cached = self.load_inner(key);
         let elapsed_us = started.elapsed().as_micros() as u64;
         self.decode_us = self.decode_us.saturating_add(elapsed_us);
@@ -1396,7 +1505,7 @@ impl TextureStore {
 
     /// 解码 `YMV` 影片的一帧(失败也计时/记字节,口径与 [`Self::load`] 一致)。
     fn load_movie(&mut self, asset: &[u8], frame: u32) -> Cached {
-        let started = std::time::Instant::now();
+        let started = yu_log::clock::Instant::now();
         let cached = self.load_movie_inner(asset, frame);
         let elapsed_us = started.elapsed().as_micros() as u64;
         self.decode_us = self.decode_us.saturating_add(elapsed_us);
@@ -1429,7 +1538,9 @@ impl TextureStore {
     /// (`0x45934c`);若每帧回包重读,单是 6MB 读取+解压就能把 30fps 打穿
     /// (实测掉到 30fps、render 1.35ms→10ms)。
     fn load_movie_inner(&mut self, asset: &[u8], frame: u32) -> Cached {
-        let container = match self.movie_container(asset) {
+        let slot = self.movie_container(asset);
+        let owned_planes: Option<(Vec<u8>, usize, usize)>;
+        let (candidate, color_jpeg, alpha_jpeg): (Vec<u8>, &[u8], Option<&[u8]>) = match &slot {
             MovieSlot::Missing => {
                 return Cached {
                     resolved: None,
@@ -1452,31 +1563,89 @@ impl TextureStore {
                         .with_detail(format!("{code}: {detail}"))),
                 };
             }
-            MovieSlot::Ready { path, container } => (path, container),
+            MovieSlot::Ready { path, container } => {
+                let info = container.info();
+                if frame >= info.frames {
+                    return Cached {
+                        resolved: Some(std::rc::Rc::from(path.as_slice())),
+                        result: Err(Diag::recoverable(code::MOVIE, Boundary::Data)
+                            .at_data(asset.to_vec(), 0)
+                            .with_detail(format!(
+                                "帧号 {frame} 越界(影片共 {} 帧;gfx 侧应已钳位)",
+                                info.frames
+                            ))),
+                    };
+                }
+                let Some((color, alpha)) = container.frame_planes(frame) else {
+                    return Cached {
+                        resolved: Some(std::rc::Rc::from(path.as_slice())),
+                        result: Err(Diag::recoverable(code::MOVIE, Boundary::Data)
+                            .at_data(asset.to_vec(), 0)
+                            .with_detail(format!("第 {frame} 帧段区间不可读"))),
+                    };
+                };
+                (path.clone(), color, alpha)
+            }
+            MovieSlot::Indexed {
+                path,
+                lookup,
+                index,
+            } => {
+                let info = index.info();
+                if frame >= info.frames {
+                    return Cached {
+                        resolved: Some(std::rc::Rc::from(path.as_slice())),
+                        result: Err(Diag::recoverable(code::MOVIE, Boundary::Data)
+                            .at_data(asset.to_vec(), 0)
+                            .with_detail(format!(
+                                "帧号 {frame} 越界(影片共 {} 帧;gfx 侧应已钳位)",
+                                info.frames
+                            ))),
+                    };
+                }
+                let Some((start, color_len, alpha_len)) = index.frame_span(frame) else {
+                    return Cached {
+                        resolved: Some(std::rc::Rc::from(path.as_slice())),
+                        result: Err(Diag::recoverable(code::MOVIE, Boundary::Data)
+                            .at_data(asset.to_vec(), 0)
+                            .with_detail(format!("第 {frame} 帧段区间不可读"))),
+                    };
+                };
+                let total = color_len.saturating_add(alpha_len);
+                let mut raw = match self.source.open_range(lookup, start, total) {
+                    Ok(bytes) if bytes.len() == total => bytes,
+                    Ok(bytes) => {
+                        return Cached {
+                            resolved: Some(std::rc::Rc::from(path.as_slice())),
+                            result: Err(Diag::recoverable(code::MOVIE, Boundary::Data)
+                                .at_data(asset.to_vec(), start)
+                                .with_detail(format!(
+                                    "第 {frame} 帧读取截断(期望 {total} 字节, 实际 {})",
+                                    bytes.len()
+                                ))),
+                        };
+                    }
+                    Err(diag) => {
+                        return Cached {
+                            resolved: Some(std::rc::Rc::from(path.as_slice())),
+                            result: Err(diag),
+                        };
+                    }
+                };
+                yu_format::ymv::decrypt_in_place(&mut raw[..color_len]);
+                if alpha_len > 0 {
+                    yu_format::ymv::decrypt_in_place(&mut raw[color_len..color_len + alpha_len]);
+                }
+                owned_planes = Some((raw, color_len, alpha_len));
+                let (buf, cl, al) = owned_planes.as_ref().expect("set above");
+                let color = &buf[..*cl];
+                let alpha = (*al > 0).then(|| &buf[*cl..*cl + *al]);
+                (path.clone(), color, alpha)
+            }
         };
-        let (candidate, container) = container;
-        let ymv = &container;
-        let info = ymv.info();
-        if frame >= info.frames {
-            return Cached {
-                resolved: Some(std::rc::Rc::from(candidate.as_slice())),
-                result: Err(Diag::recoverable(code::MOVIE, Boundary::Data)
-                    .at_data(asset.to_vec(), 0)
-                    .with_detail(format!(
-                        "帧号 {frame} 越界(影片共 {} 帧;gfx 侧应已钳位)",
-                        info.frames
-                    ))),
-            };
-        }
-        let Some((color_jpeg, alpha_jpeg)) = ymv.frame_planes(frame) else {
-            return Cached {
-                resolved: Some(std::rc::Rc::from(candidate.as_slice())),
-                result: Err(Diag::recoverable(code::MOVIE, Boundary::Data)
-                    .at_data(asset.to_vec(), 0)
-                    .with_detail(format!("第 {frame} 帧段区间不可读"))),
-            };
-        };
-        let color = match image::load_from_memory(color_jpeg) {
+        let color = match image::load_from_memory_with_format(color_jpeg, image::ImageFormat::Jpeg)
+            .or_else(|_| image::load_from_memory(color_jpeg))
+        {
             Ok(img) => img.to_rgb8(),
             Err(err) => {
                 return Cached {
@@ -1499,32 +1668,52 @@ impl TextureStore {
         // alpha 平面:只有 `标志 == 1` 且段存在时才合成;尺寸不一致时按
         // 「无 alpha」处理(畸形容器不猜,记诊断)。
         let mut alpha_note = None;
-        let alpha = alpha_jpeg.and_then(|jpeg| match image::load_from_memory(jpeg) {
-            Ok(img) => {
-                let luma = img.to_luma8();
-                if luma.width() == width && luma.height() == height {
-                    Some(luma.into_raw())
-                } else {
-                    alpha_note = Some(format!(
-                        "alpha 平面 {}x{} 与颜色平面 {}x{} 不一致;按不透明处理",
-                        luma.width(),
-                        luma.height(),
-                        width,
-                        height
-                    ));
+        let alpha = alpha_jpeg.and_then(|jpeg| {
+            match image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+                .or_else(|_| image::load_from_memory(jpeg))
+            {
+                Ok(img) => {
+                    let luma = img.to_luma8();
+                    if luma.width() == width && luma.height() == height {
+                        Some(luma.into_raw())
+                    } else {
+                        alpha_note = Some(format!(
+                            "alpha 平面 {}x{} 与颜色平面 {}x{} 不一致;按不透明处理",
+                            luma.width(),
+                            luma.height(),
+                            width,
+                            height
+                        ));
+                        None
+                    }
+                }
+                Err(err) => {
+                    alpha_note = Some(format!("alpha 平面 JPEG 解码失败: {err};按不透明处理"));
                     None
                 }
             }
-            Err(err) => {
-                alpha_note = Some(format!("alpha 平面 JPEG 解码失败: {err};按不透明处理"));
-                None
-            }
         });
-        let mut rgba = Vec::with_capacity(color.as_raw().len() / 3 * 4);
         let rgb = color.as_raw();
-        for (i, px) in rgb.chunks_exact(3).enumerate() {
-            rgba.extend_from_slice(px);
-            rgba.push(alpha.as_ref().map_or(255, |a| a[i]));
+        let pixel_count = rgb.len() / 3;
+        let mut rgba = vec![0u8; pixel_count * 4];
+        if let Some(a_plane) = alpha.as_deref() {
+            for ((dst, px), &a) in rgba
+                .chunks_exact_mut(4)
+                .zip(rgb.chunks_exact(3))
+                .zip(a_plane.iter())
+            {
+                dst[0] = px[0];
+                dst[1] = px[1];
+                dst[2] = px[2];
+                dst[3] = a;
+            }
+        } else {
+            for (dst, px) in rgba.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
+                dst[0] = px[0];
+                dst[1] = px[1];
+                dst[2] = px[2];
+                dst[3] = 255;
+            }
         }
         if let Some(note) = alpha_note {
             log::warn!(
@@ -1559,21 +1748,52 @@ impl TextureStore {
                 self.promote_prefetch(key);
             }
         }
-        let mut jobs = Vec::new();
+        let mut pending_keys: Vec<&[u8]> = Vec::new();
         let mut seen = FxHashSet::default();
-        let read_started = std::time::Instant::now();
-        let mut read_bytes = 0usize;
         for key in keys {
             if self.cache.contains_key(key.as_slice()) || !seen.insert(key.as_slice()) {
                 continue;
             }
+            pending_keys.push(key.as_slice());
+        }
+        if pending_keys.is_empty() {
+            return;
+        }
+        // Issue bounded sliding-window range prefetches for multi-asset batches so remote
+        // VFS backends fetch concurrent HTTP windows without overflowing the LRU block cache.
+        const PREFETCH_LOOKAHEAD: usize = 3;
+        let lookups: Vec<Option<LookupKey>> = if pending_keys.len() > 1 {
+            pending_keys
+                .iter()
+                .map(|key| self.resolve_existing_lookup(key))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if lookups.len() > 1 {
+            let initial: Vec<LookupKey> = lookups
+                .iter()
+                .take(PREFETCH_LOOKAHEAD)
+                .filter_map(|k| k.clone())
+                .collect();
+            if !initial.is_empty() {
+                self.source.prefetch_keys(&initial);
+            }
+        }
+        let mut jobs = Vec::new();
+        let read_started = yu_log::clock::Instant::now();
+        let mut read_bytes = 0usize;
+        for (idx, &key) in pending_keys.iter().enumerate() {
+            if let Some(Some(next_key)) = lookups.get(idx + PREFETCH_LOOKAHEAD) {
+                self.source.prefetch_keys(std::slice::from_ref(next_key));
+            }
             match self.read_source(key) {
                 Ok((candidate, bytes)) => {
                     read_bytes = read_bytes.saturating_add(bytes.len());
-                    jobs.push((key.clone(), candidate, bytes));
+                    jobs.push((key.to_vec(), candidate, bytes));
                 }
                 Err(cached) => {
-                    self.insert_cached(std::rc::Rc::from(key.as_slice()), cached);
+                    self.insert_cached(std::rc::Rc::from(key), cached);
                 }
             }
         }
@@ -1581,7 +1801,7 @@ impl TextureStore {
             return;
         }
         let read_us = u64::try_from(read_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let started = std::time::Instant::now();
+        let started = yu_log::clock::Instant::now();
         let tuning = self.tuning;
         // 只有一张图(最常见的差分切换)时**不建线程**:`scope` + spawn + join
         // 本身约 0.1ms,比解码小图还贵;单线程路径的像素与并行完全一致。
@@ -1603,43 +1823,56 @@ impl TextureStore {
             self.store_preload_result(0, result, &jobs);
             return;
         }
-        // 官方线程只有软件合成池 + 影片播放(REA 0.495 `0x463f50` / `0x422268`),
-        // 资源解码是命令内单线程;这里的并行是登记分歧(DIV-GFX-067)。
-        // 留一核给主线程/音频,上限 4;结果按输入序写回,像素与串行一致。
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().saturating_sub(1))
-            .unwrap_or(3)
-            .clamp(1, 4)
-            .min(jobs.len());
-        let chunk = jobs.len().div_ceil(workers);
-        let decoded: Vec<(usize, Result<Texture, String>)> = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for (base, part) in jobs.chunks(chunk).enumerate() {
-                handles.push(scope.spawn(move || {
-                    part.iter()
-                        .enumerate()
-                        .map(|(offset, (_, _, bytes))| {
-                            let result = std::panic::catch_unwind(|| decode_asset(bytes, tuning))
-                                .unwrap_or_else(|_| Err("PNG 解码线程 panic".to_string()));
-                            (base * chunk + offset, result)
-                        })
-                        .collect::<Vec<_>>()
-                }));
-            }
-            handles
-                .into_iter()
-                .flat_map(|handle| match handle.join() {
-                    Ok(rows) => rows,
-                    Err(_) => {
-                        log::error!(
-                            target: "yu-render",
-                            "[asset] preload worker panic; affected assets fall back to lazy decode"
-                        );
-                        Vec::new()
-                    }
-                })
-                .collect()
-        });
+        #[cfg(target_arch = "wasm32")]
+        let decoded: Vec<(usize, Result<Texture, String>)> = jobs
+            .iter()
+            .enumerate()
+            .map(|(index, (_, _, bytes))| {
+                let result = std::panic::catch_unwind(|| decode_asset(bytes, tuning))
+                    .unwrap_or_else(|_| Err("PNG 解码线程 panic".to_string()));
+                (index, result)
+            })
+            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let decoded: Vec<(usize, Result<Texture, String>)> = {
+            // 官方线程只有软件合成池 + 影片播放(REA 0.495 `0x463f50` / `0x422268`),
+            // 资源解码是命令内单线程;这里的并行是登记分歧(DIV-GFX-067)。
+            // 留一核给主线程/音频,上限 4;结果按输入序写回,像素与串行一致。
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().saturating_sub(1))
+                .unwrap_or(3)
+                .clamp(1, 4)
+                .min(jobs.len());
+            let chunk = jobs.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for (base, part) in jobs.chunks(chunk).enumerate() {
+                    handles.push(scope.spawn(move || {
+                        part.iter()
+                            .enumerate()
+                            .map(|(offset, (_, _, bytes))| {
+                                let result = std::panic::catch_unwind(|| decode_asset(bytes, tuning))
+                                    .unwrap_or_else(|_| Err("PNG 解码线程 panic".to_string()));
+                                (base * chunk + offset, result)
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .flat_map(|handle| match handle.join() {
+                        Ok(rows) => rows,
+                        Err(_) => {
+                            log::error!(
+                                target: "yu-render",
+                                "[asset] preload worker panic; affected assets fall back to lazy decode"
+                            );
+                            Vec::new()
+                        }
+                    })
+                    .collect()
+            })
+        };
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.decode_us = self.decode_us.saturating_add(elapsed_us);
         if tuning.asset_timing {
@@ -1685,6 +1918,17 @@ impl TextureStore {
             },
         };
         self.insert_cached(std::rc::Rc::from(key.as_slice()), cached);
+    }
+
+    fn resolve_existing_lookup(&self, key: &[u8]) -> Option<LookupKey> {
+        for (candidate, _) in self.candidates(key) {
+            if let Ok(lookup) = LookupKey::new(&candidate, self.codec) {
+                if self.source.exists(&lookup) {
+                    return Some(lookup);
+                }
+            }
+        }
+        None
     }
 
     fn candidates(&self, key: &[u8]) -> Vec<(Vec<u8>, Option<ImageFormat>)> {
@@ -1984,12 +2228,12 @@ fn decode_asset(bytes: &[u8], _tuning: RenderTuning) -> Result<Texture, String> 
     if is_png(bytes) && _tuning.png_backend == PngBackend::Libpng {
         // 后端选择来自宿主参数(`EngineOptions.tuning.png_backend`;Android
         // 壳经 `RunConfig.png_backend` 给值),不再读环境变量。
-        let started = std::time::Instant::now();
+        let started = yu_log::clock::Instant::now();
         let fast = crate::png_libpng::decode_texture(bytes);
         let fast_us = started.elapsed().as_micros();
         // 对比模式:同一份 PNG 两条路径都解,验证像素一致并给出倍率。
         if _tuning.png_cmp {
-            let t2 = std::time::Instant::now();
+            let t2 = yu_log::clock::Instant::now();
             let slow = decode_with_image(bytes);
             let slow_us = t2.elapsed().as_micros();
             match (&fast, &slow) {
@@ -2093,7 +2337,7 @@ fn decode_bmp32_bgra(bytes: &[u8]) -> Option<Result<Texture, String>> {
 /// 只有拿到单张图的真实解码时间,才能判断瓶颈是否在解码器。
 fn decode_with_image(bytes: &[u8]) -> Result<Texture, String> {
     #[cfg(target_os = "android")]
-    let started = std::time::Instant::now();
+    let started = yu_log::clock::Instant::now();
     let out = image::load_from_memory(bytes)
         .map(|img| Texture::from_rgba8(img.into_rgba8()))
         .map_err(|e| e.to_string());
@@ -2294,8 +2538,8 @@ mod tests {
     /// 等后台预取把已提交的 key 全部取回。超时后继续(测试断言会暴露
     /// 预取是否真正生效;不允许"等不到就算过")。
     fn wait_prefetch_idle(store: &mut TextureStore) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while std::time::Instant::now() < deadline {
+        let deadline = yu_log::clock::Instant::now() + std::time::Duration::from_secs(5);
+        while yu_log::clock::Instant::now() < deadline {
             store.drain_prefetch();
             let idle = store
                 .prefetch

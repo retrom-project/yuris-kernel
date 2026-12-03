@@ -373,41 +373,6 @@ pub(super) fn compound(code: u8, cur: &Value, rhs: &Value) -> Result<Value, yu_l
     })
 }
 
-/// 声明窗口的目标变量(单条变量指令或数组引用)。
-///
-/// 复用 `fill_cmd` 预解码的 `instrs`(#45);只有未预解码时才回退 `decode`。
-pub(super) fn target_var(w: &CmdWindow) -> Result<VarRef, yu_log::Diag> {
-    let decoded;
-    let instrs: &[crate::expr::RawInstr] = match &w.instrs {
-        Some(instrs) => instrs,
-        None => {
-            decoded = crate::expr::decode(&w.payload)?;
-            &decoded
-        }
-    };
-    let first = instrs
-        .iter()
-        .find(|i| matches!(i.op, 0x48 | 0x56 | 0x76))
-        .ok_or_else(|| {
-            diag::fatal(
-                code::rt::EXPR_MALFORMED,
-                Boundary::Script,
-                "声明窗口不含变量引用",
-            )
-        })?;
-    if first.payload.len() != 3 {
-        return Err(diag::fatal(
-            code::rt::EXPR_MALFORMED,
-            Boundary::Script,
-            "变量引用载荷不是 3 字节",
-        ));
-    }
-    Ok(VarRef::new(
-        VarSpace::from_prefix(first.payload[0]),
-        u16::from_le_bytes([first.payload[1], first.payload[2]]),
-    ))
-}
-
 /// CP932 字符串的字符数(前导字节吞掉后继)。
 pub fn str_char_count_with(codec: yu_format::Codec, bytes: &[u8]) -> usize {
     let mut i = 0;

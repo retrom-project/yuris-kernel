@@ -429,6 +429,58 @@ impl WgpuRenderer {
         })
     }
 
+    /// 用新 GPU 上下文原地重建全部 GPU 资源(WebGL2/GPU context lost 恢复用)。
+    ///
+    /// 保留 CPU 侧已解码纹理缓存(`TextureStore`)与字体/文本合成器(`TextComposer`),
+    /// 仅重建管线、GPU 纹理缓存、常驻层表面与读回缓冲;调用方须同步通知 `GfxState::invalidate_baked`
+    /// 以便下一帧完整重放存活层表面并重传纹理。
+    pub fn rebind_context(&mut self, ctx: GpuContext) -> Result<(), Diag> {
+        let mut pipelines = PipelineCache::new(&ctx)?;
+        if self.tuning.pipeline_prewarm {
+            pipelines.prewarm(&ctx);
+        }
+        let text_gpu = if ctx.text_storage && self.tuning.text_gpu {
+            match text_gpu::TextGpuRenderer::new(&ctx) {
+                Ok(renderer) => Some(renderer),
+                Err(diag) => {
+                    log::warn!(
+                        target: "yu-render",
+                        "[text-gpu] 恢复期禁用,回退 CPU 合成: {}",
+                        diag.detail
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut gpu_textures = TextureCache::new();
+        gpu_textures.set_asset_timing(self.tuning.asset_timing);
+        let mut targets = TargetSet::new();
+        targets.set_defer_enabled(self.tuning.snapshot_defer);
+
+        self.ctx = ctx;
+        self.gpu_textures = gpu_textures;
+        self.pipelines = pipelines;
+        self.targets = targets;
+        self.vertex_buffer = None;
+        self.readback = ReadbackCache::new();
+        self.scale_readback = ReadbackCache::new();
+        self.snapshot_readback = ReadbackCache::new();
+        self.surfaces = LayerSurfaces::new();
+        self.text_uploads = plan::TextUploads::default();
+        self.backbuffer = None;
+        self.backbuffer_gpu = None;
+        self.screen_surface = None;
+        self.text_gpu = text_gpu;
+        self.snapshot_registry.borrow_mut().clear();
+        self.snapshot_registry_rev.set(0);
+        self.frame_copy_bytes = 0;
+        self.frame_copy_count = 0;
+        self.total_draw_calls = 0;
+        Ok(())
+    }
+
     /// 用调用方字体源构造文本合成器(测试/自带字体)。
     pub fn with_text_source(mut self, source: yu_font::FontSource) -> Self {
         self.text = yu_render_core::TextComposer::with_source(source);
@@ -804,7 +856,7 @@ impl WgpuRenderer {
         streaming: bool,
     ) -> Result<(WgpuRenderOutput, Option<(u64, u32, u32)>), Diag> {
         let timing = self.tuning.render_timing;
-        let started = std::time::Instant::now();
+        let started = yu_log::clock::Instant::now();
         // 本帧仍被图层/文本引用的资产 = 预算回收的硬保护集合;图层只存
         // asset key,帧间 `strong_count == 1`,不保护就会被当作"无引用"回收,
         // 下一帧再解码 + 上传(差分切换的偶发尖峰)。
@@ -954,15 +1006,17 @@ impl WgpuRenderer {
         // 「提交 + 可能的读回」,读数被 `queue.submit` 污染(真机日志里
         // `rb` 每帧 374µs~15.7ms 无法区分是哪个)。
         let t_read0 = started.elapsed();
-        let mut screen_surface = {
+        let screen_surface: Arc<Surface> = {
             if !needs_cpu_screen {
                 // 实时路径且本帧无 `:/W0/` 兜底需求:不提交读回拷贝。
                 // encoder 仍要提交(它带着本帧全部绘制);`last_surface`
-                // 沿用上一份 —— 本帧没有消费者读它。
+                // 直接共享上一份 Arc —— 避免每帧克隆 3.7MB 与全屏 force_opaque。
                 self.ctx.queue.submit(Some(encoder.finish()));
-                match self.backbuffer.as_deref() {
-                    Some(prev) => prev.clone(),
-                    None => Surface::new(screen_width, screen_height, [0, 0, 0, 255]),
+                match self.backbuffer.as_ref() {
+                    Some(prev) if prev.width == screen_width && prev.height == screen_height => {
+                        Arc::clone(prev)
+                    }
+                    _ => Arc::new(Surface::new(screen_width, screen_height, [0, 0, 0, 255])),
                 }
             } else {
                 let screen = self.targets.screen().ok_or_else(|| {
@@ -970,7 +1024,7 @@ impl WgpuRenderer {
                         .with_detail("帧结束时没有屏幕目标")
                 })?;
                 let t_inside = started.elapsed();
-                let out = if streaming {
+                let mut out = if streaming {
                     self.readback.read(
                         &self.ctx,
                         &screen.texture,
@@ -998,7 +1052,10 @@ impl WgpuRenderer {
                         (started.elapsed() - t_read0).as_micros()
                     );
                 }
-                out
+                // 屏幕是 opaque 窗口(与 soft 的最终屏幕归一、浏览器 canvas 的
+                // alphaMode=opaque 一致);组 RT alpha 不进入呈现读回。
+                force_opaque(&mut out);
+                Arc::new(out)
             }
         };
         let t_readback = started.elapsed() - t_read0;
@@ -1019,11 +1076,6 @@ impl WgpuRenderer {
             .gpu_textures
             .asset_upload_bytes
             .saturating_sub(asset_before);
-        // 屏幕是 opaque 窗口(与 soft 的最终屏幕归一、浏览器 canvas 的
-        // alphaMode=opaque 一致);组 RT alpha 不进入呈现读回。
-        force_opaque(&mut screen_surface);
-        // 后缓冲与返回值共享同一份像素(未缩放时):不再 clone 整帧。
-        let screen_surface = Arc::new(screen_surface);
 
         let readback_bytes;
         let surface = match scale {

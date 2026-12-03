@@ -274,25 +274,12 @@ impl Project {
         samples: &[Sample],
         command_count: Option<usize>,
     ) -> Option<ScriptKey> {
-        let mut exes: Vec<PathBuf> = Vec::new();
-        for dir in [self.root(), self.data_root()] {
-            let Ok(entries) = std::fs::read_dir(dir) else {
+        const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
+        for (_, exe) in self.list_root_exes(MAX_EXE_BYTES) {
+            let Some(raw) = self.read_listed_file(&exe) else {
                 continue;
             };
-            let mut found: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && has_extension(p, "exe"))
-                .collect();
-            found.sort();
-            for path in found {
-                if !exes.contains(&path) {
-                    exes.push(path);
-                }
-            }
-        }
-        for exe in exes {
-            if let Some(key) = scan_one_exe(&exe, samples, command_count) {
+            if let Some(key) = scan_one_exe_bytes(&exe, &raw, samples, command_count) {
                 return Some(key);
             }
         }
@@ -517,8 +504,9 @@ fn validate_key(key: [u8; 4], samples: &[Sample], command_count: Option<usize>) 
 }
 
 /// 单个 exe:先试完整可打印串,再试前缀。
-fn scan_one_exe(
+fn scan_one_exe_bytes(
     path: &std::path::Path,
+    raw: &[u8],
     samples: &[Sample],
     command_count: Option<usize>,
 ) -> Option<ScriptKey> {
@@ -526,7 +514,6 @@ fn scan_one_exe(
     const MAX_TEXT: usize = 48;
     const MAX_RUNS: usize = 500_000;
 
-    let raw = std::fs::read(path).ok()?;
     let data = &raw[..raw.len().min(MAX_EXE_BYTES)];
     let runs = ascii_runs(data, MAX_TEXT, MAX_RUNS);
     let mut tried: HashMap<[u8; 4], ()> = HashMap::new();
@@ -581,6 +568,7 @@ fn is_script_name(name: &[u8]) -> bool {
         && name[3..8].iter().all(u8::is_ascii_digit)
 }
 
+#[allow(dead_code)]
 fn has_extension(path: &std::path::Path, ext: &str) -> bool {
     path.extension()
         .is_some_and(|value| value.eq_ignore_ascii_case(ext))
@@ -794,8 +782,9 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::write(&exe, b"\x00\x01\x02ClockupDl\x00Yu-ris\x00").unwrap();
-        let found = scan_one_exe(&exe, &samples, Some(119)).expect("exe 扫描应命中");
+        let raw = b"\x00\x01\x02ClockupDl\x00Yu-ris\x00";
+        std::fs::write(&exe, raw).unwrap();
+        let found = scan_one_exe_bytes(&exe, raw, &samples, Some(119)).expect("exe 扫描应命中");
         assert_eq!(found.bytes, key);
         assert!(matches!(found.source, KeySource::ExeScan { .. }));
         std::fs::remove_file(&exe).ok();

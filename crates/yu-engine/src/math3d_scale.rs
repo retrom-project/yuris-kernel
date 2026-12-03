@@ -9,7 +9,7 @@
 //! 这是**构建指纹**,不是按游戏名/版本猜:显式 `math3d_scale` 参数
 //! 永远优先;指纹只用于让同一个构建族免参数。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// 官方 0.474 HD 构建的 MATH3D 位置缩放。
 const SCALE: f64 = 1.28;
@@ -22,26 +22,11 @@ const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
 ///
 /// 只看工程根一层(`*.exe`),按文件名排序保证确定性;跳过超过
 /// [`MAX_EXE_BYTES`] 的文件。
-pub fn detect(project_root: &Path) -> Option<(f64, PathBuf)> {
-    let mut exes: Vec<PathBuf> = std::fs::read_dir(project_root)
-        .ok()?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            if !path.is_file() {
-                return None;
-            }
-            let name = path.file_name()?.to_str()?;
-            if !name.to_ascii_lowercase().ends_with(".exe") {
-                return None;
-            }
-            let len = entry.metadata().ok()?.len();
-            (len <= MAX_EXE_BYTES).then_some(path)
-        })
-        .collect();
-    exes.sort();
-    for path in exes {
-        let Ok(bytes) = std::fs::read(&path) else {
+pub fn detect(project: &crate::project::Project) -> Option<(f64, PathBuf)> {
+    let mut exes = project.list_root_exes(MAX_EXE_BYTES);
+    exes.sort_by(|a, b| a.1.cmp(&b.1));
+    for (_, path) in exes {
+        let Some(bytes) = project.read_listed_file(&path) else {
             continue;
         };
         if let Some(scale) = detect_in_exe(&bytes) {
@@ -157,7 +142,9 @@ fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::detect_in_exe;
+    use super::{detect, detect_in_exe};
+    use crate::project::{Project, RemoteFileEntry, RemoteProjectFs};
+    use std::sync::Arc;
 
     /// 合成一个最小 PE32:一个节,节内放 double 1.28 和 N 处绝对引用。
     fn synthetic(refs: usize, with_constant: bool) -> Vec<u8> {
@@ -190,6 +177,44 @@ mod tests {
             b[at..at + 4].copy_from_slice(&va.to_le_bytes());
         }
         b
+    }
+
+    struct RemoteExe(Vec<u8>);
+
+    impl RemoteProjectFs for RemoteExe {
+        fn open_reader(&self, _: &str, _: u64) -> Result<Box<dyn yu_vfs::ReadSeek>, String> {
+            Err("not an archive".into())
+        }
+
+        fn read_range(&self, path: &str, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+            if path != "engine.exe" {
+                return Err("unexpected file".into());
+            }
+            self.0
+                .get(offset as usize..offset as usize + len)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| "invalid range".into())
+        }
+    }
+
+    #[test]
+    fn remote_project_uses_the_same_math3d_build_fingerprint() {
+        let bytes = synthetic(6, true);
+        let project = Project::from_remote(
+            vec![
+                RemoteFileEntry {
+                    path: "engine.exe".into(),
+                    size: bytes.len() as u64,
+                },
+                RemoteFileEntry {
+                    path: "ysbin/ysc.ybn".into(),
+                    size: 8,
+                },
+            ],
+            Arc::new(RemoteExe(bytes)),
+        )
+        .unwrap();
+        assert_eq!(detect(&project).map(|(scale, _)| scale), Some(1.28));
     }
 
     #[test]

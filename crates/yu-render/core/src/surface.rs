@@ -2,6 +2,140 @@
 
 use crate::texture::Texture;
 
+/// Tight non-zero alpha bounding box and opacity summary for an RGBA8 image.
+///
+/// Computed once per decoded/cached texture or snapshot so the software compositor can
+/// skip fully transparent layers/margins and use raw `memcpy` on opaque 1:1 layers with
+/// bit-for-bit identical output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlphaMeta {
+    /// Tight non-zero alpha bounding box `[min_x, min_y, max_x_excl, max_y_excl]`.
+    /// `None` when every pixel has `alpha == 0` (or the image is empty).
+    pub bounds: Option<[u32; 4]>,
+    /// `true` iff the image is non-empty and every pixel has `alpha == 255`.
+    pub all_opaque: bool,
+}
+
+impl AlphaMeta {
+    pub const EMPTY: Self = Self {
+        bounds: None,
+        all_opaque: false,
+    };
+
+    #[inline]
+    pub const fn full_opaque(width: u32, height: u32) -> Self {
+        if width == 0 || height == 0 {
+            Self::EMPTY
+        } else {
+            Self {
+                bounds: Some([0, 0, width, height]),
+                all_opaque: true,
+            }
+        }
+    }
+
+    pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        let stride = w.saturating_mul(4);
+        if w == 0 || h == 0 || rgba.len() < stride.saturating_mul(h) {
+            return Self::EMPTY;
+        }
+        let mut min_x = w;
+        let mut max_x = 0usize;
+        let mut min_y = h;
+        let mut max_y = 0usize;
+        let mut all_opaque = true;
+
+        for y in 0..h {
+            let row = &rgba[y * stride..(y + 1) * stride];
+            let (row_any, row_all_opaque) = scan_row_alpha_flags(row);
+            if !row_all_opaque {
+                all_opaque = false;
+            }
+            if !row_any {
+                continue;
+            }
+            if min_y == h {
+                min_y = y;
+            }
+            max_y = y + 1;
+            if row_all_opaque {
+                min_x = 0;
+                max_x = w;
+                continue;
+            }
+            if min_x > 0 {
+                for x in 0..min_x {
+                    if row[x * 4 + 3] != 0 {
+                        min_x = x;
+                        break;
+                    }
+                }
+            }
+            if max_x < w {
+                for x in (max_x..w).rev() {
+                    if row[x * 4 + 3] != 0 {
+                        max_x = x + 1;
+                        break;
+                    }
+                }
+            }
+        }
+        if min_y >= max_y || min_x >= max_x {
+            Self::EMPTY
+        } else {
+            Self {
+                bounds: Some([min_x as u32, min_y as u32, max_x as u32, max_y as u32]),
+                all_opaque,
+            }
+        }
+    }
+}
+
+#[inline]
+fn scan_row_alpha_flags(row: &[u8]) -> (bool, bool) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            u32x4, u32x4_all_true, u32x4_eq, u32x4_splat, v128_and, v128_any_true, v128_or,
+        };
+        let mask = u32x4_splat(0xFF00_0000);
+        let mut acc_or = u32x4_splat(0);
+        let mut acc_and = mask;
+        let (chunks, rem) = row.as_chunks::<16>();
+        for c in chunks {
+            let v = u32x4(
+                u32::from_ne_bytes([c[0], c[1], c[2], c[3]]),
+                u32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+                u32::from_ne_bytes([c[8], c[9], c[10], c[11]]),
+                u32::from_ne_bytes([c[12], c[13], c[14], c[15]]),
+            );
+            acc_or = v128_or(acc_or, v);
+            acc_and = v128_and(acc_and, v);
+        }
+        let mut any = v128_any_true(v128_and(acc_or, mask));
+        let mut all_opaque = u32x4_all_true(u32x4_eq(v128_and(acc_and, mask), mask));
+        for px in rem.chunks_exact(4) {
+            let a = px[3];
+            any |= a != 0;
+            all_opaque &= a == 255;
+        }
+        return (any, all_opaque);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut or_a = 0u8;
+        let mut and_a = 0xFFu8;
+        for px in row.chunks_exact(4) {
+            let a = px[3];
+            or_a |= a;
+            and_a &= a;
+        }
+        (or_a != 0, and_a == 255)
+    }
+}
+
 /// RGBA8 表面(行优先,直通 alpha)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Surface {
@@ -10,18 +144,72 @@ pub struct Surface {
     pub rgba: Vec<u8>,
 }
 
+/// Fill a slice whose length is a multiple of 4 with a repeating RGBA pixel pattern.
+///
+/// Builds an L1-cache-resident 16 KiB tile via doubling `copy_within`, then stamps
+/// it across the buffer with bulk `memory.copy` (`copy_within`) so the source stays
+/// hot in L1 while writing sequentially at native SIMD `memcpy` bandwidth.
+pub fn fill_rgba_pattern(dst: &mut [u8], rgba: [u8; 4]) {
+    let len = dst.len() & !3;
+    if len == 0 {
+        return;
+    }
+    if rgba[0] == rgba[1] && rgba[0] == rgba[2] && rgba[0] == rgba[3] {
+        dst[..len].fill(rgba[0]);
+        return;
+    }
+    const TILE_BYTES: usize = 16 * 1024;
+    let tile_limit = len.min(TILE_BYTES);
+    dst[..4].copy_from_slice(&rgba);
+    let mut filled = 4usize;
+    while filled < tile_limit {
+        let step = filled.min(tile_limit - filled);
+        dst.copy_within(0..step, filled);
+        filled += step;
+    }
+    while filled < len {
+        let step = tile_limit.min(len - filled);
+        dst.copy_within(0..step, filled);
+        filled += step;
+    }
+}
+
+/// Allocate a `Vec<u8>` of `pixel_count * 4` bytes filled with `rgba`, avoiding
+/// redundant zero-initialization when `rgba` is non-zero.
+pub fn alloc_filled_rgba(pixel_count: usize, rgba: [u8; 4]) -> Vec<u8> {
+    let byte_len = pixel_count.saturating_mul(4);
+    if byte_len == 0 {
+        return Vec::new();
+    }
+    if rgba == [0, 0, 0, 0] {
+        return vec![0u8; byte_len];
+    }
+    if rgba[0] == rgba[1] && rgba[0] == rgba[2] && rgba[0] == rgba[3] {
+        return vec![rgba[0]; byte_len];
+    }
+    const TILE_BYTES: usize = 16 * 1024;
+    let tile_limit = byte_len.min(TILE_BYTES);
+    let mut bytes = Vec::with_capacity(byte_len);
+    bytes.extend_from_slice(&rgba);
+    while bytes.len() < tile_limit {
+        let step = bytes.len().min(tile_limit - bytes.len());
+        bytes.extend_from_within(0..step);
+    }
+    while bytes.len() < byte_len {
+        let step = tile_limit.min(byte_len - bytes.len());
+        bytes.extend_from_within(0..step);
+    }
+    bytes
+}
+
 impl Surface {
     /// 用单一 RGBA 颜色填满。
     pub fn new(width: u32, height: u32, rgba: [u8; 4]) -> Self {
         let pixels = (width as usize).saturating_mul(height as usize);
-        let mut bytes = Vec::with_capacity(pixels.saturating_mul(4));
-        for _ in 0..pixels {
-            bytes.extend_from_slice(&rgba);
-        }
         Self {
             width,
             height,
-            rgba: bytes,
+            rgba: alloc_filled_rgba(pixels, rgba),
         }
     }
 

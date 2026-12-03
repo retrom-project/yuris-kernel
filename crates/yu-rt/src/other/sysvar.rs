@@ -20,22 +20,26 @@ pub(crate) fn read(
     indices: &[i64],
 ) -> Option<Result<Value, yu_log::Diag>> {
     let name = vm.sysvars().get(var.id)?.name.as_str();
-    let frames = state
-        .gosub_frames
-        .get(vm.current_task())
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+    let frames = st.other_frames.as_slice();
     match name {
         "_PINT" | "_PFLT" | "_PSTR" => Some(read_pint(frames, st, name, indices)),
         "_RINT" | "_RFLT" | "_RSTR" => Some(read_rint(frames, st, name, indices)),
-        "_PFLG" => Some(
-            param_index(indices)
-                .map(|n| Value::Int(frames.last().map(|f| f.arg_flags[n] as i64).unwrap_or(0))),
-        ),
-        "_RFLG" => Some(
-            param_index(indices)
-                .map(|n| Value::Int(frames.last().map(|f| f.ret_flags[n] as i64).unwrap_or(0))),
-        ),
+        "_PFLG" => Some(param_index(indices).map(|n| {
+            Value::Int(
+                frames
+                    .last()
+                    .map(|f| i64::from((f.arg_flags_mask & (1u16 << n)) != 0))
+                    .unwrap_or(0),
+            )
+        })),
+        "_RFLG" => Some(param_index(indices).map(|n| {
+            Value::Int(
+                frames
+                    .last()
+                    .map(|f| i64::from((f.ret_flags_mask & (1u16 << n)) != 0))
+                    .unwrap_or(0),
+            )
+        })),
         "_DROPFILE_NUM" => Some(Ok(Value::Int(i64::from(state.drop_file_num)))),
         "_DROPFILE" => {
             let n = indices.first().copied().unwrap_or(0);
@@ -65,18 +69,9 @@ fn read_pint(
     let n = param_index(indices)?;
     let frame = frames.last();
     let out = match name {
-        "_PINT" => Ok(frame
-            .and_then(|f| f.args_int[n].clone())
-            .unwrap_or(Value::Int(0))),
-        "_PFLT" => Ok(Value::Float(
-            frame
-                .and_then(|f| f.args_flt[n].as_ref())
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-        )),
-        _ => Ok(frame
-            .and_then(|f| f.args_str[n].clone())
-            .unwrap_or_else(|| Value::Str(Vec::new()))),
+        "_PINT" => Ok(Value::Int(frame.map(|f| f.get_arg_int(n)).unwrap_or(0))),
+        "_PFLT" => Ok(Value::Float(frame.map(|f| f.get_arg_flt(n)).unwrap_or(0.0))),
+        _ => Ok(Value::Str(frame.map(|f| f.get_arg_str(n)).unwrap_or_default())),
     };
     out
 }
@@ -91,18 +86,9 @@ fn read_rint(
     // 任务基帧 = 空帧(与共享 `st.frames.last()` 的默认值一致)。
     let frame = frames.last();
     let out = match name {
-        "_RINT" => Ok(frame
-            .and_then(|f| f.ret_int[n].clone())
-            .unwrap_or(Value::Int(0))),
-        "_RFLT" => Ok(Value::Float(
-            frame
-                .and_then(|f| f.ret_flt[n].as_ref())
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0),
-        )),
-        _ => Ok(frame
-            .and_then(|f| f.ret_str[n].clone())
-            .unwrap_or_else(|| Value::Str(Vec::new()))),
+        "_RINT" => Ok(Value::Int(frame.map(|f| f.get_ret_int(n)).unwrap_or(0))),
+        "_RFLT" => Ok(Value::Float(frame.map(|f| f.get_ret_flt(n)).unwrap_or(0.0))),
+        _ => Ok(Value::Str(frame.map(|f| f.get_ret_str(n)).unwrap_or_default())),
     };
     out
 }
@@ -122,6 +108,7 @@ fn note_read(state: &State, d: yu_log::Diag) {
         d
     };
     state.read_diags.borrow_mut().push(d);
+    state.has_read_diags.set(true);
 }
 
 fn read_str(

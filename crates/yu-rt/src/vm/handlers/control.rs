@@ -6,11 +6,14 @@ use super::helpers::*;
 use super::*;
 
 impl Vm {
-
     // ---------------------------------------------------------- 控制流
 
     /// `GOSUB`:手册 `control/gosub.html`;引擎 §3.16(参数组 A + 调用栈)。
-    pub(super) fn op_gosub(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_gosub(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         if cmd.windows.is_empty() {
             return Err(windows_error(cmd, "至少需要 # 标签窗口").into());
         }
@@ -28,14 +31,13 @@ impl Vm {
             // 运行时翻译:角色注册(`es.CHAR.NAME`)与选项等按调用点 +
             // 求值顺序替换字符串参数。只改 Str;数字/浮点原样通过。
             let value = match self.translation.as_mut() {
-                Some(table) => {
-                    table.translate_call_arg(st.script_id, cmd.pc, arg_ord, value)
-                }
+                Some(table) => table.translate_call_arg(st.script_id, cmd.pc, arg_ord, value),
                 None => value,
             };
             arg_ord += 1;
-            frame.args[idx] = Some(ty.coerce(value));
-            frame.arg_flags[idx] = true;
+            let slots = frame.slots_mut();
+            slots.args[idx] = Some(ty.coerce(value));
+            slots.arg_flags[idx] = true;
         }
         // `YU_SP_TRACE=1`:定点记录 0.500 精灵动画宏的入口参数。
         // 只覆盖 `SP.SETADD.SET`/`SP.GO.SET`/`SP.SET.SET` 三个调用点,
@@ -51,13 +53,15 @@ impl Vm {
                     Some(String::from_utf8_lossy(&rest[..len]).into_owned())
                 })
                 .unwrap_or_default();
-            static SP_TRACE_N: std::sync::atomic::AtomicU32 =
-                std::sync::atomic::AtomicU32::new(0);
+            static SP_TRACE_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = SP_TRACE_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n < 60 {
                 eprintln!(
                     "[sp] s{} pc{} -> {} args={:?}",
-                    st.script_id, cmd.pc, name, frame.args
+                    st.script_id,
+                    cmd.pc,
+                    name,
+                    frame.slots.as_ref().map(|s| &s.args)
                 );
             }
         }
@@ -90,11 +94,16 @@ impl Vm {
     /// `RETURN`:手册 `control/return.html`;引擎 §3.16(写调用方那一层后弹栈)。
     ///
     /// 手册 `basic/task.html`:`GOSUB` 嵌套不存在时到达 `RETURN` 的任务**自动消失**。
-    pub(super) fn op_return(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_return(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         if st.frames.len() <= 1 {
             // 基帧 RETURN = 任务结束(手册 `basic/task.html`)。
             return Ok(StepOutcome::Finish);
         }
+        let mut has_ret = false;
         let mut ret: [Option<Value>; 16] = Default::default();
         let mut flags = [false; 16];
         for w in &cmd.windows {
@@ -108,6 +117,7 @@ impl Vm {
             let value = self.eval_window(st, w)?;
             ret[idx] = Some(ty.coerce(value));
             flags[idx] = true;
+            has_ret = true;
         }
         let frame = st.frames.pop().expect("帧数 > 1");
         // 被调层未闭合的 IF/LOOP 不得泄漏给调用方(块结构按调用层独立)。
@@ -115,8 +125,14 @@ impl Vm {
         st.loops.truncate(frame.loop_depth);
         // 返回值写进**调用方**那一层(弹出后 `last_mut()`)。
         if let Some(caller) = st.frames.last_mut() {
-            caller.ret = ret;
-            caller.ret_flags = flags;
+            if has_ret {
+                let slots = caller.slots_mut();
+                slots.ret = ret;
+                slots.ret_flags = flags;
+            } else if let Some(slots) = caller.slots.as_mut() {
+                slots.ret = Default::default();
+                slots.ret_flags = [false; 16];
+            }
         }
         let from_pc = cmd.pc;
         self.jump_to(
@@ -191,9 +207,14 @@ impl Vm {
     /// ⇒ 记诊断后按**「假」**处理;`Fatal` 照常抛出(任务终止)。
     /// 策略集中在这里:两处各写一份时曾经分叉过 —— `ELSE` 用 `?` 抛出,
     /// 通用错误处理「留痕后继续下一条」,于是直接落进 else 体。
-    pub(super) fn eval_condition(&mut self, st: &mut ExecState, w: &CmdWindow) -> Result<bool, VmError> {
-        match self.eval_window(st, w) {
-            Ok(v) => Ok(v.truthy()?),
+    pub(crate) fn eval_condition(
+        &mut self,
+        st: &mut ExecState,
+        w: &CmdWindow,
+    ) -> Result<bool, VmError> {
+        match self.eval_window_raw(st, w) {
+            Ok(Ok(i)) => Ok(i != 0),
+            Ok(Err(v)) => Ok(v.truthy()?),
             Err(d) => {
                 let recoverable = matches!(
                     d.severity,
@@ -249,14 +270,16 @@ impl Vm {
             )
             .into());
         }
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: JumpKind::IfFalse,
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: JumpKind::IfFalse,
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
@@ -268,7 +291,11 @@ impl Vm {
     /// - **0 窗口**:商业包 726 次 —— 编译器在「无条件 else 体」处发出的形态
     ///   (实测结构:`ELSE wc=0` → 体 → `IFEND`,如 v494 s52 g60..g65)。
     ///   语义 = 进入 else 体(条件缺省为真)。
-    pub(super) fn op_else(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_else(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         if cmd.windows.is_empty() {
             // 无条件 else 体:继续执行下一条(与「条件缺省 = 真」同义)。
             return Ok(StepOutcome::Continue);
@@ -299,37 +326,49 @@ impl Vm {
         }
         let next = cmd.windows[1].rec.length;
         let to = if next != 0 { next } else { top.end_pc };
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: JumpKind::Else,
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: JumpKind::Else,
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
 
     /// `IFBLEND`:无条件跳到当前块出口(§3.13;手册 IF 页)。
-    pub(super) fn op_ifblend(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_ifblend(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         let top = *st.if_stack.last().ok_or_else(|| {
             diag::fatal(code::rt::CMD_WINDOWS, Boundary::Script, "IFBLEND 无配对 IF")
         })?;
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: top.end_pc,
-            to_script: st.script_id,
-            kind: JumpKind::Else,
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: top.end_pc,
+                to_script: st.script_id,
+                kind: JumpKind::Else,
+            });
+        }
         st.pc = top.end_pc;
         Ok(StepOutcome::Continue)
     }
 
     /// `IFEND`:弹块帧(§3.13:depth-- 并清出口)。
-    pub(super) fn op_ifend(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_ifend(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         if st.if_stack.pop().is_none() {
             return Err(diag::fatal(
                 code::rt::CMD_WINDOWS,
@@ -344,13 +383,21 @@ impl Vm {
     }
 
     /// `IFBREAK[LV]`:退 LV 层块并跳该层出口(§3.13 opcode 47)。
-    pub(super) fn op_ifbreak(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_ifbreak(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         let lv = self.level_param(st, cmd)?;
         self.if_break_to(st, cmd, lv, false)
     }
 
     /// `IFCONTINUE[LV]`:退 LV 层并跳该层入口 pc(§3.13 opcode 48)。
-    pub(super) fn op_ifcontinue(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_ifcontinue(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         let lv = self.level_param(st, cmd)?;
         self.if_break_to(st, cmd, lv, true)
     }
@@ -394,27 +441,32 @@ impl Vm {
             // 即**保留**目标层,由目标 IFEND 弹掉它。
             st.if_stack.truncate(keep + 1);
         }
-        // 深度跟随引擎的 `task+0x3e`(截断结果),不要再写目标层记录的
-        // 进入基址:IFBREAK 时它比引擎深度少 1。
+        // IFBREAK keeps the target level until IFEND pops it.
         st.base_a = st.if_stack.len() as u8;
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: to,
-            to_script: st.script_id,
-            kind: if cont {
-                JumpKind::IfContinue
-            } else {
-                JumpKind::IfBreak
-            },
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: to,
+                to_script: st.script_id,
+                kind: if cont {
+                    JumpKind::IfContinue
+                } else {
+                    JumpKind::IfBreak
+                },
+            });
+        }
         st.pc = to;
         Ok(StepOutcome::Continue)
     }
 
     /// `LOOP`:手册 `control/loop.html`;引擎 §3.13(opcode 56)。
-    pub(super) fn op_loop(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_loop(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         if cmd.windows.len() < 2 {
             return Err(windows_error(cmd, "LOOP 需要 2 个窗口(SET/LOOPEND 目标)").into());
         }
@@ -449,7 +501,11 @@ impl Vm {
     }
 
     /// `LOOPEND`:手册 `control/loop.html`;引擎 §3.13(opcode 59)。
-    pub(super) fn op_loopend(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_loopend(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         let Some(top) = st.loops.last().copied() else {
             return Err(diag::fatal(
                 code::rt::CMD_WINDOWS,
@@ -470,14 +526,16 @@ impl Vm {
             }
             // `_LC` 必须读到新值;引擎 LOOPEND 先 +1 再回跳。
             st.base_a = top.base_a;
-            self.emit_flow(VmEvent::Jump {
-                frame: self.frame(),
-                script: st.script_id,
-                pc: cmd.pc,
-                to_pc: top.body_pc,
-                to_script: st.script_id,
-                kind: JumpKind::LoopBack,
-            });
+            if self.record_events {
+                self.emit_flow(VmEvent::Jump {
+                    frame: self.frame(),
+                    script: st.script_id,
+                    pc: cmd.pc,
+                    to_pc: top.body_pc,
+                    to_script: st.script_id,
+                    kind: JumpKind::LoopBack,
+                });
+            }
             st.pc = top.body_pc;
         } else {
             st.loops.pop();
@@ -486,13 +544,21 @@ impl Vm {
     }
 
     /// `LOOPBREAK[LV]`:手册 `control/loopbreak.html`;引擎 §3.13(opcode 57)。
-    pub(super) fn op_loopbreak(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_loopbreak(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         let lv = self.level_param(st, cmd)?;
         self.loop_jump(st, cmd, lv, false)
     }
 
     /// `LOOPCONTINUE[LV]`:手册 `control/loopcontinue.html`;§3.13(opcode 58)。
-    pub(super) fn op_loopcontinue(&mut self, st: &mut ExecState, cmd: &Cmd) -> Result<StepOutcome, VmError> {
+    pub(super) fn op_loopcontinue(
+        &mut self,
+        st: &mut ExecState,
+        cmd: &Cmd,
+    ) -> Result<StepOutcome, VmError> {
         let lv = self.level_param(st, cmd)?;
         self.loop_jump(st, cmd, lv, true)
     }
@@ -534,18 +600,20 @@ impl Vm {
             st.if_stack.truncate(target.if_depth);
         }
         st.base_a = target.base_a;
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: cmd.pc,
-            to_pc: target.end_pc,
-            to_script: st.script_id,
-            kind: if cont {
-                JumpKind::LoopContinue
-            } else {
-                JumpKind::LoopBreak
-            },
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: cmd.pc,
+                to_pc: target.end_pc,
+                to_script: st.script_id,
+                kind: if cont {
+                    JumpKind::LoopContinue
+                } else {
+                    JumpKind::LoopBreak
+                },
+            });
+        }
         st.pc = target.end_pc;
         Ok(StepOutcome::Continue)
     }
@@ -726,6 +794,9 @@ impl Vm {
             .windows
             .get(index)
             .ok_or_else(|| windows_error(cmd, "缺少标签窗口"))?;
+        if let Some(hit) = w.const_label {
+            return Ok(Some(hit));
+        }
         // 常量标签(窗口里没有变量引用)按调用点缓存:官方语料的
         // `GOSUB #label` 每帧成千上万次,旧实现每次都重解码窗口、
         // 在 BTreeMap 里按字节查表、再把 `Label` 的两个堆字符串克隆一遍。
@@ -804,14 +875,16 @@ impl Vm {
             )
             .into());
         }
-        self.emit_flow(VmEvent::Jump {
-            frame: self.frame(),
-            script: st.script_id,
-            pc: from_pc,
-            to_pc,
-            to_script,
-            kind,
-        });
+        if self.record_events {
+            self.emit_flow(VmEvent::Jump {
+                frame: self.frame(),
+                script: st.script_id,
+                pc: from_pc,
+                to_pc,
+                to_script,
+                kind,
+            });
+        }
         st.script_id = to_script;
         st.pc = to_pc;
         st.base_a = base_a;
