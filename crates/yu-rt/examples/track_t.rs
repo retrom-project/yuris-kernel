@@ -30,7 +30,7 @@ fn main() {
     match vm.store().slot(r) {
         Some(s) => {
             let nz: Vec<(usize, String)> = s
-                .data
+                .to_values()
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| matches!(v, yu_rt::value::Value::Str(b) if !b.is_empty()))
@@ -48,7 +48,7 @@ fn main() {
             println!(
                 "after dims={:?} nonempty={} first: {:?}",
                 s.dims,
-                s.data
+                s.to_values()
                     .iter()
                     .filter(|v| matches!(v, yu_rt::value::Value::Str(b) if !b.is_empty()))
                     .count(),

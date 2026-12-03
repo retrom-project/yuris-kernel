@@ -28,11 +28,11 @@ fn main() {
         let r = VarRef::new(VarSpace::Dollar, *id);
         if let Some(slot) = vm.store().slot(r) {
             let nz = slot
-                .data
+                .to_values()
                 .iter()
                 .filter(|v| matches!(v, yu_rt::value::Value::Str(b) if !b.is_empty()))
                 .count();
-            println!("${id} dims={dims:?} nonempty={nz}/{}", slot.data.len());
+            println!("${id} dims={dims:?} nonempty={nz}/{}", slot.len());
         }
     }
     let hits: Vec<_> = vm

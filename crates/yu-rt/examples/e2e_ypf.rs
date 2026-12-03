@@ -60,7 +60,7 @@ fn main() {
     let digest = |vm: &Vm| {
         let mut h = String::new();
         for (r, slot) in vm.store().iter() {
-            h.push_str(&format!("{}={:?};", r.display(), slot.data));
+            h.push_str(&format!("{}={:?};", r.display(), slot.to_values()));
         }
         yu_rt::sysvar_abi::sha256_hex(h.as_bytes())
     };

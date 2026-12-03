@@ -21,7 +21,7 @@ fn main() {
         if slot.ty != yu_rt::value::ElemType::Str {
             continue;
         }
-        for (i, v) in slot.data.iter().enumerate() {
+        for (i, v) in slot.to_values().iter().enumerate() {
             if let Value::Str(b) = v {
                 let s = String::from_utf8_lossy(b);
                 if s.to_ascii_lowercase()
