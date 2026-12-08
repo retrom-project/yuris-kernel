@@ -1911,3 +1911,161 @@ fn cginfo_lint2_reads_layer_button_number() {
     assert_eq!(query("BT"), Value::Int(23), "写入的按钮号应回读");
     assert_eq!(query("NO.SUCH.LAYER"), Value::Int(0), "缺层 = 没有按钮");
 }
+
+#[test]
+fn cgact_gradation_modes_and_region_are_executable() {
+    let table = table();
+    let mut gfx = state();
+    gfx.consume_events(&[
+        frame_start(1),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", s("FACE")),
+                arg(&table, "CG", "FILE", s("face")),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("FACE")),
+                arg(&table, "CGACT", "GRADATION", i(1)),
+                arg(&table, "CGACT", "SET", i(40)),
+                arg(&table, "CGACT", "SET2", i(100)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("FACE")),
+                arg(&table, "CGACT", "GRADATION", i(2)),
+                arg(&table, "CGACT", "SET", i(0)),
+                arg(&table, "CGACT", "SET2", i(31)),
+                arg(&table, "CGACT", "X", i(0)),
+                arg(&table, "CGACT", "X2", i(31)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", s("FACE")),
+                arg(&table, "CGACT", "GRADATION", i(3)),
+                arg(&table, "CGACT", "SET", i(0)),
+                arg(&table, "CGACT", "SET2", i(10)),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    assert!(
+        gfx.diagnostics().is_empty(),
+        "CGACT[GRADATION] 不应产出未实现/不支持诊断: {:?}",
+        gfx.diagnostics()
+    );
+    let f = gfx.frame();
+    let actions: Vec<&str> = f
+        .passes
+        .iter()
+        .flat_map(|p| p.ops.iter())
+        .filter_map(|op| match op {
+            yu_gfx::Op::Image(img) => {
+                assert_eq!(img.status, yu_gfx::OpStatus::Executable);
+                Some(img.action.name())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actions, vec!["gradation1", "gradation2", "gradation_noop"]);
+}
+
+#[test]
+fn menuinfo_queries_official_defaults_priority_missing_and_menuend() {
+    let table = table();
+    let mut gfx = state();
+    let menu_call = |frame: u64, cmd: &str, args: Vec<yu_rt::event::ArgValue>| {
+        yu_rt::event::VmEvent::DomainCall {
+            frame,
+            domain: yu_rt::event::Domain::Menu,
+            name: cmd.to_string(),
+            args,
+            script: None,
+            pc: None,
+        }
+    };
+    gfx.consume_events(&[
+        frame_start(1),
+        menu_call(
+            1,
+            "MENU",
+            vec![
+                arg(&table, "MENU", "ID", s("MIN/")),
+                arg(&table, "MENU", "Z", i(10)),
+                arg(&table, "MENU", "NAME", s("ROOT")),
+            ],
+        ),
+        menu_call(
+            1,
+            "MENU",
+            vec![
+                arg(&table, "MENU", "ID", s("MIN/BACK")),
+                arg(&table, "MENU", "Z", i(20)),
+                arg(&table, "MENU", "CODE", i(1001)),
+                arg(&table, "MENU", "NAME", s("Back")),
+            ],
+        ),
+        frame_end(1),
+    ]);
+    assert!(gfx.diagnostics().is_empty(), "{:?}", gfx.diagnostics());
+
+    let ask = |gfx: &yu_gfx::GfxState, id: &str, flags: &[&str]| {
+        let mut args = vec![arg(&table, "MENUINFO", "ID", s(id))];
+        for fl in flags {
+            args.push(arg(&table, "MENUINFO", fl, i(1)));
+        }
+        gfx.query_info("MENUINFO", &args).expect("MENUINFO")
+    };
+    // 官方初值(REA `nekonin.exe` `0x46bf90`): E=1, A=256, CHECK=0。
+    assert_eq!(ask(&gfx, "MIN", &["EXIST"]), Value::Int(1));
+    assert_eq!(ask(&gfx, "MIN/", &["Z"]), Value::Int(10));
+    assert_eq!(ask(&gfx, ":/M0/MIN/BACK", &["E"]), Value::Int(1));
+    assert_eq!(ask(&gfx, "MIN/BACK", &["A"]), Value::Int(256));
+    assert_eq!(ask(&gfx, "MIN/BACK", &["CHECK"]), Value::Int(0));
+    assert_eq!(ask(&gfx, "MIN/BACK", &["CODE"]), Value::Int(1001));
+    assert_eq!(ask(&gfx, "MIN/BACK", &["NAME"]), Value::Str(b"Back".to_vec()));
+    // 官方固定优先级(`0x44931d..0x449389`): EXIST > E > A > Z > CHECK > CODE > NAME。
+    assert_eq!(ask(&gfx, "MIN/BACK", &["CODE", "A", "E"]), Value::Int(1));
+    assert_eq!(ask(&gfx, "MIN/BACK", &["NAME", "A"]), Value::Int(256));
+    // 缺失菜单项不报错,写 0 / ""(`0x4494c4`)。
+    assert_eq!(ask(&gfx, "MISSING", &["EXIST"]), Value::Int(0));
+    assert_eq!(ask(&gfx, "MISSING", &["A"]), Value::Int(0));
+    assert_eq!(ask(&gfx, "MISSING", &["NAME"]), Value::Str(Vec::new()));
+
+    // 增量更新 A/CHECK 后读回,再通过 MENUEND 删除父节点及其子项。
+    gfx.consume_events(&[
+        frame_start(2),
+        menu_call(
+            2,
+            "MENU",
+            vec![
+                arg(&table, "MENU", "ID", s("MIN/BACK")),
+                arg(&table, "MENU", "A", i(0)),
+                arg(&table, "MENU", "CHECK", i(1)),
+            ],
+        ),
+        frame_end(2),
+    ]);
+    assert_eq!(ask(&gfx, "MIN/BACK", &["A"]), Value::Int(0));
+    assert_eq!(ask(&gfx, "MIN/BACK", &["CHECK"]), Value::Int(1));
+    assert_eq!(ask(&gfx, "MIN/BACK", &["CODE"]), Value::Int(1001));
+
+    gfx.consume_events(&[
+        frame_start(3),
+        menu_call(3, "MENUEND", vec![arg(&table, "MENUEND", "ID", s("MIN/"))]),
+        frame_end(3),
+    ]);
+    assert_eq!(ask(&gfx, "MIN", &["EXIST"]), Value::Int(0));
+    assert_eq!(ask(&gfx, "MIN/BACK", &["EXIST"]), Value::Int(0));
+}

@@ -28,6 +28,9 @@ pub(crate) struct State {
     pub(crate) free_frames: Vec<gosub::GosubFrame>,
     /// 已执行装载期静态声明的脚本(避免重复 reset)。
     pub(crate) statics_applied: std::collections::BTreeSet<u32>,
+    /// `PRODUCT[COM=56/57]` 更新检查周期标志(v555 `nekonin_spin_2.exe`
+    /// `ds:0x8721cc`;`0`=关/`1`=每日/`2`=每周/`3`=每月,启动初值 `0`)。
+    pub(crate) update_check_mode: i8,
     /// `PRODUCT[COM=22]` 的跨行词法状态(`/* ... */` 块注释)。
     pub(crate) scenario_lex: scenario::LexState,
     /// `_STR`/`_INT` 读侧发现的静默回退(未声明/错型/非字符串系统变量)。
@@ -46,6 +49,7 @@ impl State {
             last_text_lines: 0,
             free_frames: Vec::new(),
             statics_applied: std::collections::BTreeSet::new(),
+            update_check_mode: 0,
             scenario_lex: scenario::LexState::default(),
             read_diags: std::cell::RefCell::new(Vec::new()),
             has_read_diags: std::cell::Cell::new(false),

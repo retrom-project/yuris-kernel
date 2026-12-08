@@ -264,8 +264,10 @@ impl Vm {
                 self.input_state_mut().set_code(id, v);
                 return Ok(StepOutcome::Continue);
             }
-            // `_PAD_*` / `_PADNUM_*`(手册 ○)= 设定手柄码计数器。
-            if name.starts_with("_PADNUM_") || name.starts_with("_PAD_") {
+            // `_PAD_*` / `_PADNUM_*`(手册 ○)= 设定手柄码计数器(`_PAD_NUMBER` 只读)。
+            if name != "_PAD_NUMBER"
+                && (name.starts_with("_PADNUM_") || name.starts_with("_PAD_"))
+            {
                 let is_num = name.starts_with("_PADNUM_");
                 let base = name
                     .strip_prefix("_PADNUM_")

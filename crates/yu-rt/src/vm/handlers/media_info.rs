@@ -655,10 +655,10 @@ impl Vm {
         }
         // 事件流仍记录命令事实(trace/golden 需要);宿主会忽略 INFO 本身,
         // 真正的读取走下面的 query。
-        let domain = if name == "WINDOWINFO" {
-            Domain::Window
-        } else {
-            Domain::Graphics
+        let domain = match name {
+            "WINDOWINFO" => Domain::Window,
+            "MENUINFO" => Domain::Menu,
+            _ => Domain::Graphics,
         };
         if let Some(event_args) = event_args {
             self.emit_domain(domain, name.to_string(), event_args);

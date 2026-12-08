@@ -308,5 +308,73 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let q = load(vec2<i32>(sx, sy));
         return pack(vec4<u32>(q.x, q.y, q.z, px.w));
     }
+    // GRADATION(21=水平 X, 22=垂直 Y):REA `nekonin3.exe` `0x42dfa0` /
+    // `nekonin_spin_2.exe` `0x42e694`,与 soft `apply_gradation` 逐像素同式。
+    // u.amount = SET, u.set2 = SET2, u.n = (rx0, ry0, rx1, ry1)。
+    if (u.mode == 21u || u.mode == 22u) {
+        let rx0 = i32(u.n.x);
+        let ry0 = i32(u.n.y);
+        let rx1 = i32(u.n.z);
+        let ry1 = i32(u.n.w);
+        let rev = u.amount > u.set2;
+        let lo = select(u.amount, u.set2, rev);
+        let hi = select(u.set2, u.amount, rev);
+        let span = hi - lo;
+        var a = i32(px.w);
+        if (u.mode == 21u) {
+            if (p.y >= ry0 && p.y <= ry1) {
+                if (!rev) {
+                    if (lo <= d.x - 1) {
+                        let x_lo = max(lo, 0);
+                        let x_hi = clamp(hi, -1, d.x - 1);
+                        if (p.x > x_hi) {
+                            a = 0;
+                        } else if (span > 0 && p.x >= x_lo) {
+                            let t = (((p.x - lo) * 255) / span) & 255;
+                            a = (a * (255 - t)) / 255;
+                        }
+                    }
+                } else {
+                    if (hi >= 0) {
+                        let x_lo = clamp(lo, 0, d.x);
+                        let x_hi = min(hi, d.x - 1);
+                        if (p.x < x_lo) {
+                            a = 0;
+                        } else if (span > 0 && p.x <= x_hi) {
+                            let factor = (((p.x - lo) * 255) / span) & 255;
+                            a = (a * factor) / 255;
+                        }
+                    }
+                }
+            }
+        } else {
+            if (p.y >= lo && p.y <= hi) {
+                if (!rev) {
+                    if (rx0 <= d.x - 1) {
+                        let x_lo = max(rx0, 0);
+                        let x_hi = clamp(rx1, -1, d.x - 1);
+                        if (p.x > x_hi) {
+                            a = 0;
+                        } else if (span > 0 && p.x >= x_lo) {
+                            let factor = (((p.y - lo) * 255) / span) & 255;
+                            a = (a * factor) / 255;
+                        }
+                    }
+                } else {
+                    if (rx1 >= 0) {
+                        let x_lo = clamp(rx0, 0, d.x);
+                        let x_hi = min(rx1, d.x - 1);
+                        if (p.x < x_lo) {
+                            a = 0;
+                        } else if (span > 0 && p.x <= x_hi) {
+                            let t = (((p.y - lo) * 255) / span) & 255;
+                            a = (a * (255 - t)) / 255;
+                        }
+                    }
+                }
+            }
+        }
+        return pack(vec4<u32>(px.x, px.y, px.z, u32(clamp(a, 0, 255))));
+    }
     return pack(px);
 }

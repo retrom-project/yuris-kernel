@@ -1047,6 +1047,151 @@ pub fn apply_merge_at_layers_rgba(
     }
 }
 
+/// `CGACT[GRADATION=mode SET=s0 SET2=s1]`:v555 线性 alpha 渐变滤镜。
+///
+/// 逐指令对齐原生 v555 实现(REA `nekonin3.exe` `0x42dfa0` 与
+/// `nekonin_spin_2.exe` `0x42e694`):
+/// - `mode == 1`(水平 X 方向,`0x42eaa6`):仅作用在行 `[ry0..=ry1]` 内:
+///   - `s0 < s1`:`x < s0` 不变;`s0 <= x <= s1` 按 `factor = 255 - ((x - s0) * 255) / (s1 - s0)`
+///     缩放 alpha(`a = a * factor / 255`);`x > s1` 清零 alpha。
+///   - `s0 > s1`(交换 `lo = s1, hi = s0`):`x < lo` 清零 alpha;`lo <= x <= hi` 按
+///     `factor = ((x - lo) * 255) / (hi - lo)` 缩放 alpha;`x > hi` 不变。
+///   - `s0 == s1`:`x > clamp(s1, -1, w - 1)` 清零 alpha,其余不变。
+/// - `mode == 2`(垂直 Y 方向,`0x42e6f3`):仅作用在行 `[min(s0,s1)..=max(s0,s1)]` ∩ `[0..h)`:
+///   - `s0 < s1`:`rx0 <= x <= rx1` 按 `factor = ((y - s0) * 255) / (s1 - s0)` 缩放 alpha;
+///     `x > rx1` 清零 alpha。
+///   - `s0 > s1`(交换 `lo = s1, hi = s0`):`x < rx0` 清零 alpha;
+///     `rx0 <= x <= rx1` 按 `factor = 255 - ((y - lo) * 255) / (hi - lo)` 缩放 alpha。
+///   - `s0 == s1`:仅在 `y == s0` 行上对 `x > rx1` 清零 alpha。
+/// - 其余 `mode`:官方直接返回(no-op,`0x42e6ed`)。
+pub fn apply_gradation(
+    texture: &mut Texture,
+    mode: u8,
+    set: i64,
+    set2: i64,
+    x: Option<f64>,
+    y: Option<f64>,
+    x2: Option<f64>,
+    y2: Option<f64>,
+) {
+    let (w, h) = (texture.width as i64, texture.height as i64);
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let rx0 = x.map_or(0, |v| v.round() as i64).clamp(0, w - 1);
+    let ry0 = y.map_or(0, |v| v.round() as i64).clamp(0, h - 1);
+    let rx1 = x2.map_or(w - 1, |v| v.round() as i64).clamp(0, w - 1);
+    let ry1 = y2.map_or(h - 1, |v| v.round() as i64).clamp(0, h - 1);
+    let (lo, hi, rev) = if set > set2 {
+        (set2, set, true)
+    } else {
+        (set, set2, false)
+    };
+    let stride = (w as usize) * 4;
+    match mode {
+        1 => {
+            if ry0 > ry1 {
+                return;
+            }
+            if !rev {
+                if lo > w - 1 {
+                    return;
+                }
+                let x_lo = lo.max(0);
+                let x_hi = hi.clamp(-1, w - 1);
+                let span = hi - lo;
+                for py in ry0..=ry1 {
+                    let row = (py as usize) * stride;
+                    if span > 0 {
+                        for px in x_lo..=x_hi {
+                            let t = (((px - lo) * 255) / span) & 0xff;
+                            let factor = 255 - t;
+                            let idx = row + (px as usize) * 4 + 3;
+                            let a = i64::from(texture.rgba[idx]);
+                            texture.rgba[idx] = ((a * factor) / 255) as u8;
+                        }
+                    }
+                    for px in (x_hi + 1)..w {
+                        texture.rgba[row + (px as usize) * 4 + 3] = 0;
+                    }
+                }
+            } else {
+                if hi < 0 {
+                    return;
+                }
+                let x_lo = lo.clamp(0, w);
+                let x_hi = hi.min(w - 1);
+                let span = hi - lo;
+                for py in ry0..=ry1 {
+                    let row = (py as usize) * stride;
+                    for px in 0..x_lo {
+                        texture.rgba[row + (px as usize) * 4 + 3] = 0;
+                    }
+                    if span > 0 {
+                        for px in x_lo..=x_hi {
+                            let factor = (((px - lo) * 255) / span) & 0xff;
+                            let idx = row + (px as usize) * 4 + 3;
+                            let a = i64::from(texture.rgba[idx]);
+                            texture.rgba[idx] = ((a * factor) / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        2 => {
+            let y_lo = lo.max(0);
+            let y_hi = hi.min(h - 1);
+            if y_lo > y_hi {
+                return;
+            }
+            let span = hi - lo;
+            if !rev {
+                if rx0 > w - 1 {
+                    return;
+                }
+                let x_lo = rx0.max(0);
+                let x_hi = rx1.clamp(-1, w - 1);
+                for py in y_lo..=y_hi {
+                    let row = (py as usize) * stride;
+                    if span > 0 {
+                        let factor = (((py - lo) * 255) / span) & 0xff;
+                        for px in x_lo..=x_hi {
+                            let idx = row + (px as usize) * 4 + 3;
+                            let a = i64::from(texture.rgba[idx]);
+                            texture.rgba[idx] = ((a * factor) / 255) as u8;
+                        }
+                    }
+                    for px in (x_hi + 1)..w {
+                        texture.rgba[row + (px as usize) * 4 + 3] = 0;
+                    }
+                }
+            } else {
+                if rx1 < 0 {
+                    return;
+                }
+                let x_lo = rx0.clamp(0, w);
+                let x_hi = rx1.min(w - 1);
+                for py in y_lo..=y_hi {
+                    let row = (py as usize) * stride;
+                    for px in 0..x_lo {
+                        texture.rgba[row + (px as usize) * 4 + 3] = 0;
+                    }
+                    if span > 0 {
+                        let t = (((py - lo) * 255) / span) & 0xff;
+                        let factor = 255 - t;
+                        for px in x_lo..=x_hi {
+                            let idx = row + (px as usize) * 4 + 3;
+                            let a = i64::from(texture.rgba[idx]);
+                            texture.rgba[idx] = ((a * factor) / 255) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1881,5 +2026,101 @@ mod tests {
         let base = grid(5, 5);
         assert_eq!(px_at(&t, 0, 0), px_at(&base, 1, 1));
         assert_eq!(px_at(&t, 2, 2), px_at(&base, 3, 3));
+    }
+
+    #[test]
+    fn gradation_mode1_horizontal_fade_out_and_clear_tail() {
+        // REA `nekonin3.exe` `0x42dfa0` / `nekonin_spin_2.exe` `0x42eaa6`:
+        // SET=2, SET2=6 on width 10: x<2 untouched, x=2..=6 fades 255->0, x>6 alpha=0.
+        let mut t = solid(10, 2, [200, 100, 50, 255]);
+        apply_gradation(&mut t, 1, 2, 6, None, None, None, None);
+        let expected_a: [u8; 10] = [
+            255, // x=0 < 2
+            255, // x=1 < 2
+            255, // x=2: factor = 255 - 0 = 255
+            192, // x=3: t = 255/4 = 63, factor = 192
+            128, // x=4: t = 510/4 = 127, factor = 128
+            64,  // x=5: t = 765/4 = 191, factor = 64
+            0,   // x=6: t = 1020/4 = 255, factor = 0
+            0,   // x=7 > 6
+            0,   // x=8 > 6
+            0,   // x=9 > 6
+        ];
+        for y in 0..2 {
+            for x in 0..10 {
+                assert_eq!(
+                    px_at(&t, x, y),
+                    [200, 100, 50, expected_a[x as usize]],
+                    "mode1 fade-out mismatch at ({x}, {y})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gradation_mode1_reverse_fade_in_and_y_region_clip() {
+        // SET=6, SET2=2 (rev): x<2 alpha=0, x=2..=6 fades 0->255, x>6 untouched;
+        // clipped to rows y=1..=2 so rows 0 and 3 stay untouched.
+        let mut t = solid(8, 4, [10, 20, 30, 128]);
+        apply_gradation(&mut t, 1, 6, 2, None, Some(1.0), None, Some(2.0));
+        for x in 0..8 {
+            assert_eq!(px_at(&t, x, 0)[3], 128, "row 0 outside region");
+            assert_eq!(px_at(&t, x, 3)[3], 128, "row 3 outside region");
+        }
+        let expected_a: [u8; 8] = [
+            0,   // x=0 < 2
+            0,   // x=1 < 2
+            0,   // x=2: factor=0
+            31,  // x=3: factor=63 -> 128*63/255 = 31
+            63,  // x=4: factor=127 -> 128*127/255 = 63
+            95,  // x=5: factor=191 -> 128*191/255 = 95
+            128, // x=6: factor=255 -> 128*255/255 = 128
+            128, // x=7 > 6
+        ];
+        for y in 1..=2 {
+            for x in 0..8 {
+                assert_eq!(px_at(&t, x, y)[3], expected_a[x as usize], "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn gradation_mode1_equal_endpoints_hard_cut() {
+        let mut t = solid(6, 1, [1, 2, 3, 255]);
+        apply_gradation(&mut t, 1, 2, 2, None, None, None, None);
+        assert_eq!(
+            (0..6).map(|x| px_at(&t, x, 0)[3]).collect::<Vec<_>>(),
+            vec![255, 255, 255, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn gradation_mode2_vertical_fade_in_reverse_and_noop() {
+        // REA `nekonin_spin_2.exe` `0x42e6f3`: mode 2 SET=0 SET2=4 fades 0->255 top-to-bottom.
+        let mut t = solid(3, 5, [255, 255, 255, 255]);
+        apply_gradation(&mut t, 2, 0, 4, None, None, None, None);
+        let expected_in: [u8; 5] = [0, 63, 127, 191, 255];
+        for y in 0..5 {
+            for x in 0..3 {
+                assert_eq!(px_at(&t, x, y)[3], expected_in[y as usize], "in ({x},{y})");
+            }
+        }
+
+        // Reverse: SET=4 SET2=0 fades 255->0 top-to-bottom inside x=1..=2, clearing x=0.
+        let mut t2 = solid(3, 5, [255, 255, 255, 255]);
+        apply_gradation(&mut t2, 2, 4, 0, Some(1.0), None, Some(2.0), None);
+        let expected_out: [u8; 5] = [255, 192, 128, 64, 0];
+        for y in 0..5 {
+            assert_eq!(px_at(&t2, 0, y)[3], 0, "x < rx0 cleared at y={y}");
+            for x in 1..=2 {
+                assert_eq!(px_at(&t2, x, y)[3], expected_out[y as usize], "out ({x},{y})");
+            }
+        }
+
+        // Unsupported mode (e.g. 3) is a no-op (`0x42e6ed`).
+        let mut t3 = solid(2, 2, [9, 8, 7, 200]);
+        let before = t3.rgba.clone();
+        apply_gradation(&mut t3, 3, 0, 1, None, None, None, None);
+        assert_eq!(t3.rgba, before);
     }
 }

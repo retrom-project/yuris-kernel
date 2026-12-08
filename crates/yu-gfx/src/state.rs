@@ -327,21 +327,50 @@ fn decrement_layer_count(
     }
 }
 
-/// 一个菜单层(`MENU[ID=…]`;手册 `menu/menu.html`)。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// 一个菜单层(`MENU[ID=…]`;手册 `menu/menu.html`,REA `nekonin.exe` `0x46bf90`)。
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MenuEntry {
-    /// `NAME`:菜单项名;`Some(空)` = 分隔线(手册)。
-    name: Option<Vec<u8>>,
-    /// `E`:0 = 暂时不存在。
-    enabled: Option<i64>,
-    /// `A`:0 = 灰色不可选,否则 0..256。
-    alpha: Option<i64>,
+    /// `NAME`:菜单项名;空串 = 分隔线(手册)。
+    name: Vec<u8>,
+    /// `E`:默认 `1`(`0x46bfcb`),`0` = 暂时不存在。
+    enabled: i64,
+    /// `A`:默认 `256`(`0x46bfcf` `WORD 0x100`),`0` = 灰色不可选。
+    alpha: i64,
     /// `Z`:优先级。
-    z: Option<i64>,
-    /// `CHECK`:复选标记。
-    check: Option<i64>,
-    /// `CODE`:被选中时写入 `@_MENUCODE` 的值(宿主消费)。
-    code: Option<i64>,
+    z: i64,
+    /// `CHECK`:复选标记(默认 `0`)。
+    check: i64,
+    /// `CODE`:被选中时写入 `@_MENUCODE` 的值(默认 `0`)。
+    code: i64,
+}
+
+impl Default for MenuEntry {
+    fn default() -> Self {
+        Self {
+            name: Vec::new(),
+            enabled: 1,
+            alpha: 256,
+            z: 0,
+            check: 0,
+            code: 0,
+        }
+    }
+}
+
+/// 归一化菜单路径(REA `nekonin.exe` `0x40ce84`):`\`→`/`、去可选 `:/M0/`
+/// 前缀与尾部 `/`,确保 `MENU ID="MIN/"` 与 `MENUINFO ID="MIN"` 命中同一节点。
+fn normalize_menu_id(raw: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = raw
+        .iter()
+        .map(|&b| if b == b'\\' { b'/' } else { b })
+        .collect();
+    if let Some(rest) = out.strip_prefix(b":/M0/") {
+        out = rest.to_vec();
+    }
+    while out.len() > 1 && out.ends_with(b"/") {
+        out.pop();
+    }
+    out
 }
 
 /// 图形域状态机。
@@ -467,8 +496,8 @@ pub struct GfxState {
     ///
     /// `MENU` 只建立/修改菜单层,本身不显示;`WINDOW[MENUID=:/M0]` 才把
     /// 菜单层集绑定为窗口菜单栏(宿主原生菜单,内核无窗口系统)。
-    /// 这里保存完整状态供宿主消费;`MENUACT`/`MENUINFO` 不走本表
-    /// (仍是显式未接线,见 VM 域分派按命令名收窄)。
+    /// `MENUINFO` 经 [`Self::query_menuinfo`] 读取本表(REA `nekonin.exe`
+    /// `0x449298`);`MENUACT` 仍为显式未接线。
     menu: BTreeMap<Vec<u8>, MenuEntry>,
     /// 窗口状态(按 `NO`;0 = 主窗口)。
     windows: BTreeMap<u8, WindowState>,
@@ -1410,6 +1439,7 @@ impl GfxState {
                     Domain::Graphics => self.dispatch(name, args),
                     Domain::Window => self.dispatch_window(name, args),
                     Domain::Movie => self.dispatch_movie(name, args),
+                    Domain::Menu => self.dispatch_menu(name, args),
                     // Sound/Save/System 域各有自己的宿主消费(事件只消费一次),
                     // gfx 不看它们 —— 有意的分域,不是丢事件(Q1 自查 b 类)。
                     _ => {}
@@ -2592,11 +2622,89 @@ impl GfxState {
             "FONTINFO" => self.query_fontinfo(args),
             "WINDOWINFO" => self.query_windowinfo(args),
             "YMVINFO" => self.query_ymvinfo(args),
+            "MENUINFO" => self.query_menuinfo(args),
             other => Err(error::unimplemented(
                 error::code::INFO_UNSUPPORTED,
                 format!("未知 INFO 命令 `{other}`"),
             )),
         }
+    }
+
+    /// `MENUINFO[ID, LET, EXIST|E|A|Z|CHECK|CODE|NAME]`(REA `nekonin.exe` `0x449298`)。
+    ///
+    /// 官方语义:
+    /// - 按 `ID` 查菜单树;**节点不存在时不报错**,向整数/浮点 `LET` 写 `0`、向字符串 `LET` 写 `""`
+    ///   (`0x4494c4..0x4495c0`);
+    /// - 节点存在时按固定优先级 `EXIST > E > A > Z > CHECK > CODE > NAME` 取首个置位字段
+    ///   (`0x44931d..0x449389`),写入对应值(`E`/`CHECK` 按有符号字节、`A` 按有符号 16 位字)。
+    fn query_menuinfo(&self, args: &[ArgValue]) -> Result<Value, Diag> {
+        let resolved = self.params.resolve("MENUINFO", args);
+        let mut id: Option<Vec<u8>> = None;
+        let mut flags: BTreeMap<&str, bool> = BTreeMap::new();
+        for r in resolved {
+            match r.name {
+                Some("ID") => match r.value {
+                    Value::Str(b) => id = Some(b.clone()),
+                    _ => return Err(arg_type_diag("MENUINFO", "ID", "字符串")),
+                },
+                Some("LET") => {}
+                Some(name @ ("EXIST" | "E" | "A" | "Z" | "CHECK" | "CODE" | "NAME")) => {
+                    let active = match r.value {
+                        Value::Int(n) => *n != 0,
+                        Value::Float(f) => *f != 0.0,
+                        Value::Str(b) => !b.is_empty(),
+                    };
+                    if active {
+                        flags.insert(name, true);
+                    }
+                }
+                Some(other) => {
+                    return Err(error::unimplemented(
+                        error::code::INFO_UNSUPPORTED,
+                        format!("MENUINFO 字段 `{other}` 未取证"),
+                    ));
+                }
+                None => {
+                    return Err(error::unimplemented(
+                        error::code::ARG_MISSING,
+                        format!("MENUINFO 槽 {} 不在 ysc 参数表内", r.slot),
+                    ));
+                }
+            }
+        }
+        let Some(id) = id else {
+            return Err(error::recoverable(
+                error::code::ARG_MISSING,
+                "MENUINFO 缺 ID",
+            ));
+        };
+        let flag = ["EXIST", "E", "A", "Z", "CHECK", "CODE", "NAME"]
+            .into_iter()
+            .find(|name| flags.contains_key(name));
+        let Some(flag) = flag else {
+            return Err(error::unimplemented(
+                error::code::INFO_MULTI,
+                "MENUINFO 未给出查询字段",
+            ));
+        };
+        let key = normalize_menu_id(&id);
+        let Some(entry) = self.menu.get(&key) else {
+            return Ok(if flag == "NAME" {
+                Value::Str(Vec::new())
+            } else {
+                Value::Int(0)
+            });
+        };
+        Ok(match flag {
+            "EXIST" => Value::Int(1),
+            "E" => Value::Int(i64::from(entry.enabled as i8)),
+            "A" => Value::Int(i64::from(entry.alpha as i16)),
+            "Z" => Value::Int(entry.z),
+            "CHECK" => Value::Int(i64::from(entry.check as i8)),
+            "CODE" => Value::Int(entry.code),
+            "NAME" => Value::Str(entry.name.clone()),
+            _ => Value::Int(0),
+        })
     }
 
     /// `YMVINFO[ID, IDNO, LET, NUM|SX|SY|FPS]`(官方 `0x459b98`)。
@@ -3478,7 +3586,12 @@ impl GfxState {
         match name {
             "MENU" => {
                 let mut id: Option<Vec<u8>> = None;
-                let mut entry = MenuEntry::default();
+                let mut name_val: Option<Vec<u8>> = None;
+                let mut enabled: Option<i64> = None;
+                let mut alpha: Option<i64> = None;
+                let mut z: Option<i64> = None;
+                let mut check: Option<i64> = None;
+                let mut code: Option<i64> = None;
                 for a in args {
                     let Some(pname) = self.menu_names.get(usize::from(a.slot)).cloned().flatten()
                     else {
@@ -3491,14 +3604,14 @@ impl GfxState {
                             other => self.arg_type("MENU", &pname, "字符串", other),
                         },
                         "NAME" => match &a.value {
-                            Value::Str(bytes) => entry.name = Some(bytes.clone()),
+                            Value::Str(bytes) => name_val = Some(bytes.clone()),
                             other => self.arg_type("MENU", &pname, "字符串", other),
                         },
-                        "E" => entry.enabled = int_arg(&a.value),
-                        "A" => entry.alpha = int_arg(&a.value),
-                        "Z" => entry.z = int_arg(&a.value),
-                        "CHECK" => entry.check = int_arg(&a.value),
-                        "CODE" => entry.code = int_arg(&a.value),
+                        "E" => enabled = int_arg(&a.value),
+                        "A" => alpha = int_arg(&a.value),
+                        "Z" => z = int_arg(&a.value),
+                        "CHECK" => check = int_arg(&a.value),
+                        "CODE" => code = int_arg(&a.value),
                         other => self.push_diag(
                             "MENU",
                             error::unimplemented(
@@ -3515,45 +3628,54 @@ impl GfxState {
                     );
                     return;
                 };
-                // 逐项覆盖:只写本次给出的属性(手册示例就是增量更新)。
-                let slot = self.menu.entry(id).or_default();
-                if entry.name.is_some() {
-                    slot.name = entry.name;
+                // 逐项覆盖:新建项按官方 `0x46bf90` 置初值(`E=1`/`A=256`),
+                // 随后仅覆盖本次显式给出的属性(手册增量更新语义)。
+                let key = normalize_menu_id(&id);
+                let slot = self.menu.entry(key).or_default();
+                if let Some(v) = name_val {
+                    slot.name = v;
                 }
-                if entry.enabled.is_some() {
-                    slot.enabled = entry.enabled;
+                if let Some(v) = enabled {
+                    slot.enabled = v;
                 }
-                if entry.alpha.is_some() {
-                    slot.alpha = entry.alpha;
+                if let Some(v) = alpha {
+                    slot.alpha = v;
                 }
-                if entry.z.is_some() {
-                    slot.z = entry.z;
+                if let Some(v) = z {
+                    slot.z = v.max(1);
                 }
-                if entry.check.is_some() {
-                    slot.check = entry.check;
+                if let Some(v) = check {
+                    slot.check = v;
                 }
-                if entry.code.is_some() {
-                    slot.code = entry.code;
+                if let Some(v) = code {
+                    slot.code = v;
                 }
             }
             "MENUEND" => {
-                for a in args {
-                    let Some(pname) = self.menu_names.get(usize::from(a.slot)).cloned().flatten()
-                    else {
-                        continue;
-                    };
-                    if &*pname == "ID" {
-                        if let Value::Str(bytes) = &a.value {
-                            self.menu.remove(bytes);
-                        }
-                    }
+                let ids: Vec<Vec<u8>> = self
+                    .params
+                    .resolve("MENUEND", args)
+                    .into_iter()
+                    .filter(|r| r.name == Some("ID"))
+                    .filter_map(|r| match r.value {
+                        Value::Str(bytes) => Some(normalize_menu_id(bytes)),
+                        _ => None,
+                    })
+                    .collect();
+                for key in ids {
+                    self.menu.remove(&key);
+                    let mut prefix = key;
+                    prefix.push(b'/');
+                    self.menu.retain(|k, _| !k.starts_with(&prefix));
                 }
             }
+            // 由 VM 的 `op_info` 同步调用 `query_menuinfo`;事件流仅作留痕。
+            "MENUINFO" => {}
             other => self.push_diag(
                 other,
                 error::unimplemented(
                     error::code::COMMAND_UNIMPLEMENTED,
-                    "菜单域命令未接线(MENU/MENUEND 之外的 MENU* 尚无宿主状态机)",
+                    "菜单域命令未接线(MENU/MENUEND/MENUINFO 之外的 MENU* 尚无宿主状态机)",
                 ),
             ),
         }
@@ -6896,8 +7018,9 @@ impl GfxState {
                 OpStatus::Unimplemented("gfx.imageop.set.range")
             } else if (x.is_some() || y.is_some() || x2.is_some() || y2.is_some())
                 && !action.is_resize()
+                && !action.is_gradation()
             {
-                // `TRIM`/`MEIDO` 不接受区域(手册例 7/22 的用法都没有 X/X2)。
+                // `TRIM`/`MEIDO` 等原地滤镜不接受区域(`RESIZE`/`GRADATION` 例外)。
                 OpStatus::Unimplemented("gfx.imageop.region.unsupported")
             } else {
                 match self.nodes.get(source) {
@@ -9357,6 +9480,7 @@ static IMAGE_ACTIONS: &[(&str, ImageAction)] = &[
     ("RECTPAINT", ImageAction::RectPaint),
     ("RECTPAINT2", ImageAction::RectPaint2),
     ("RECTPAINT3", ImageAction::RectPaint3),
+    ("GRADATION", ImageAction::Other("gradation1")),
     ("TEXT", ImageAction::Text),
     ("SIZE", ImageAction::SizeNearest),
     ("SIZE2", ImageAction::SizeBilinear),
@@ -9425,9 +9549,19 @@ fn first_image_action(
 ) -> Option<(&'static str, ImageAction)> {
     let active = active_params(params);
     // 参数顺序即编译器窗口顺序;取第一个出现的动作。
-    for (name, _, _) in params {
+    for (name, val, _) in params {
         if !active.contains(&**name) {
             continue;
+        }
+        if name.as_ref() == "GRADATION" {
+            // REA `nekonin3.exe` `0x42dfa0` (`kind=3`,恒模式 1)与
+            // `nekonin_spin_2.exe` `0x42e694` (`kind=7`,模式 1=水平/2=垂直/其余 no-op)。
+            let act = match val.as_int() {
+                Some(1) => ImageAction::Other("gradation1"),
+                Some(2) => ImageAction::Other("gradation2"),
+                _ => ImageAction::Other("gradation_noop"),
+            };
+            return Some(("GRADATION", act));
         }
         for (candidate, action) in IMAGE_ACTIONS {
             if name.as_ref() == *candidate {

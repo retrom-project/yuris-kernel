@@ -2259,9 +2259,11 @@ fn apply_image_pixels(
         }
     };
     // `DIFFUSION` 的 `SET/2 <= 0` 在官方只做一次整面 memcpy ⇒ 恒等;
+    // `GRADATION` 的非 1/2 模式在官方直接返回 ⇒ 同型恒等;
     // 提前返回,连基面都不必物化。
-    if image.action.name() == "diffusion"
-        && image.set.as_ref().and_then(|v| v.as_int()).unwrap_or(0) / 2 <= 0
+    if image.action.name() == "gradation_noop"
+        || (image.action.name() == "diffusion"
+            && image.set.as_ref().and_then(|v| v.as_int()).unwrap_or(0) / 2 <= 0)
     {
         return Ok(());
     }
@@ -2281,6 +2283,9 @@ fn apply_image_pixels(
         ImageAction::Other("raster2") => Some(17),
         ImageAction::Other("raster3") => Some(18),
         ImageAction::Other("whirlpool") => Some(19),
+        // v555 `CGACT[GRADATION=1/2]` 走 `transform.wgsl` 的 21/22。
+        ImageAction::Other("gradation1") => Some(21),
+        ImageAction::Other("gradation2") => Some(22),
         _ => None,
     };
     // `DIFFUSION`(`FUN_004358d4`):每轮两遍(正向 + 反向),每遍一次 fullscreen
@@ -2373,11 +2378,20 @@ fn apply_image_pixels(
         pipelines
             .ensure_transform_pipeline(ctx)
             .map_err(|d| format!("{}: {}", d.code, d.detail))?;
-        // 旋涡的半径表长度 trunc((hypot(w,h)+1)*0.5+1)(着色器无 f64)。
+        // 旋涡的半径表长度 trunc((hypot(w,h)+1)*0.5+1)(着色器无 f64);
+        // GRADATION(21/22) 传夹取后的 [rx0, ry0, rx1, ry1]。
         let n = if mode == 19 {
             let hyp = (f64::from(width)).powi(2) + (f64::from(height)).powi(2);
             let maxr = ((hyp.sqrt() + 1.0) * 0.5 + 1.0).max(1.0) as u32;
             [maxr, 0, 0, 0]
+        } else if mode == 21 || mode == 22 {
+            let w_max = i64::from(width) - 1;
+            let h_max = i64::from(height) - 1;
+            let rx0 = image.x.map_or(0, |v| v.round() as i64).clamp(0, w_max) as u32;
+            let ry0 = image.y.map_or(0, |v| v.round() as i64).clamp(0, h_max) as u32;
+            let rx1 = image.x2.map_or(w_max, |v| v.round() as i64).clamp(0, w_max) as u32;
+            let ry1 = image.y2.map_or(h_max, |v| v.round() as i64).clamp(0, h_max) as u32;
+            [rx0, ry0, rx1, ry1]
         } else {
             [0; 4]
         };
