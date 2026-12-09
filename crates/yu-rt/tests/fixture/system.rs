@@ -1205,3 +1205,158 @@ fn system_sx_sy_updates_engine_screen_for_555_family() {
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(vm.screen(), (1280, 720));
 }
+
+/// `_PAD_NUMBER` / `_PAD_*` / `_PADNUM_*` 读写往返(REA `nekonin.exe`
+/// `0x448236`/`0x44818e`/`0x44812e`/`0x4480df`/`0x44807f`)。
+/// 修复前 `sysvar::read` 未把 `_PAD_`/`_PADNUM_` 路由至 `read_button`,
+/// 且 `read_button` 只剥离 `"PAD_"` 导致 `_PADNUM_*` 也落空报错。
+#[test]
+fn pad_and_padnum_sysvars_read_write_roundtrip() {
+    let mut b = ProjectBuilder::new();
+    b.sysvars_abi = true;
+    let abi = yu_rt::sysvar_abi::SysVarTable::builtin_abi();
+    let sid = |name: &str| -> u16 {
+        abi.decls
+            .iter()
+            .position(|d| d.name == name)
+            .expect("ABI sysvar") as u16
+    };
+    let pad_num = sid("_PAD_NUMBER");
+    let pad_up = sid("_PAD_UP");
+    let pad_btn = sid("_PAD_BUTTON");
+    let padnum_up = sid("_PADNUM_UP");
+    let padnum_btn = sid("_PADNUM_BUTTON");
+
+    let base = 1000u16;
+    for i in 0..5u16 {
+        b.vars.push(VarSpec {
+            kind: 1,
+            group: 0,
+            script_id: 0,
+            var_id: base + i,
+            value_type: 1,
+            dims: vec![],
+            init: Init::Int(-99),
+        });
+    }
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        // LET @_PAD_UP(0) = -5 (未按时允许写负值)
+        GroupSpec::new(OP_LET)
+            .window(0, ex::cat(&[ex::r#ref(0x40, pad_up), ex::i8_(0), ex::aload()]))
+            .window(0, ex::i8_(-5)),
+        // LET @_PADNUM_UP(0) = 7
+        GroupSpec::new(OP_LET)
+            .window(0, ex::cat(&[ex::r#ref(0x40, padnum_up), ex::i8_(0), ex::aload()]))
+            .window(0, ex::i8_(7)),
+        // LET @_PADNUM_BUTTON(0, 1) = 3
+        GroupSpec::new(OP_LET)
+            .window(
+                0,
+                ex::cat(&[
+                    ex::r#ref(0x40, padnum_btn),
+                    ex::i8_(0),
+                    ex::i8_(1),
+                    ex::aload(),
+                ]),
+            )
+            .window(0, ex::i8_(3)),
+        // 读回 @_PAD_NUMBER / @_PAD_UP(0) / @_PAD_BUTTON(0,1) / @_PADNUM_UP(0) / @_PADNUM_BUTTON(0,1)
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, base))
+            .window(0, ex::get(0x40, pad_num)),
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, base + 1))
+            .window(0, ex::cat(&[ex::r#ref(0x40, pad_up), ex::i8_(0), ex::aload()])),
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, base + 2))
+            .window(
+                0,
+                ex::cat(&[
+                    ex::r#ref(0x40, pad_btn),
+                    ex::i8_(0),
+                    ex::i8_(1),
+                    ex::aload(),
+                ]),
+            ),
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, base + 3))
+            .window(0, ex::cat(&[ex::r#ref(0x40, padnum_up), ex::i8_(0), ex::aload()])),
+        GroupSpec::new(OP_LET)
+            .window(0, ex::r#ref(0x40, base + 4))
+            .window(
+                0,
+                ex::cat(&[
+                    ex::r#ref(0x40, padnum_btn),
+                    ex::i8_(0),
+                    ex::i8_(1),
+                    ex::aload(),
+                ]),
+            ),
+        GroupSpec::new(OP_END),
+    ]];
+    let mut vm = boot(b);
+    let report = vm.tick_at(0, &no_input());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let rd = |i: u16| vm.store().read(VarRef::new(VarSpace::At, base + i), &[]).unwrap();
+    assert_eq!(rd(0), Value::Int(0), "_PAD_NUMBER");
+    assert_eq!(rd(1), Value::Int(-5), "_PAD_UP(0)");
+    assert_eq!(rd(2), Value::Int(0), "_PAD_BUTTON(0, 1)");
+    assert_eq!(rd(3), Value::Int(7), "_PADNUM_UP(0)");
+    assert_eq!(rd(4), Value::Int(3), "_PADNUM_BUTTON(0, 1)");
+}
+
+/// `MENUINFO` 路由到 `GraphicsHost::query("MENUINFO", ...)` 并将结果写回 `LET`
+/// (REA `nekonin.exe` `0x449298`)。
+#[test]
+fn menuinfo_queries_graphics_host_and_writes_let() {
+    struct StubMenuHost;
+    impl yu_rt::event::GraphicsHost for StubMenuHost {
+        fn apply_event(&mut self, _event: &yu_rt::event::VmEvent) {}
+        fn query(
+            &mut self,
+            command: &str,
+            args: &[yu_rt::event::ArgValue],
+        ) -> Result<Value, yu_log::Diag> {
+            assert_eq!(command, "MENUINFO");
+            assert_eq!(args.len(), 2, "ID + A,不含 LET");
+            Ok(Value::Int(256))
+        }
+    }
+    let mut b = ProjectBuilder::new();
+    let op = b
+        .commands
+        .iter()
+        .position(|c| c.0 == "MENUINFO")
+        .expect("MENUINFO in fixture");
+    b.commands[op].1 = vec![("LET", 0, 0), ("ID", 1, 0), ("A", 0, 3)];
+    let op = u8::try_from(op).unwrap();
+    let sys = b.sysvars.len() as u16;
+    b.vars.push(VarSpec {
+        kind: 1,
+        group: 0,
+        script_id: 0,
+        var_id: sys,
+        value_type: 1,
+        dims: vec![],
+        init: Init::Int(-1),
+    });
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        GroupSpec::new(op)
+            .window(0, ex::r#ref(0x40, sys))
+            .window(1, ex::s("MIN/BACK"))
+            .window(2, ex::i8_(1)),
+        GroupSpec::new(OP_END),
+    ]];
+    let mut vm = boot(b);
+    vm.set_graphics_host(Box::new(StubMenuHost));
+    let report = vm.tick_at(0, &no_input());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        vm.store().read(VarRef::new(VarSpace::At, sys), &[]).unwrap(),
+        Value::Int(256)
+    );
+}

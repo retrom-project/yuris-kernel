@@ -486,12 +486,43 @@ impl Vm {
                     ),
                 }
             }
+            // 0x1B/0x1C(27/28):影片期主窗口重绘旁路标志(`nekonin_spin_2.exe`
+            // `0x45a2ed`/`0x45a2e1` 写 `ds:0x87244c = 1/0`,由 GDI/D3D 绘制循环
+            // `0x40429e`/`0x404347` 读取)。宿主影片叠层由 `MOVIE` 状态独立管理,
+            // 与 `COM=80/81` 同型安全 no-op。
+            27 | 28 => {
+                self.report_aligned_stub(
+                    "PRODUCT",
+                    "COM=27/28 影片期重绘旁路标志 ds:0x87244c:宿主影片叠层独立管理,no-op",
+                );
+            }
             // 0x33/0x34:日志初始化 / 写 debuglog.txt。
             51 | 52 => {
                 self.report_aligned_stub(
                     "PRODUCT",
                     "COM=51/52 日志初始化/写 debuglog.txt:宿主无该调试文件,同型 no-op",
                 );
+            }
+            // 0x38(56):读取更新检查周期字节(`nekonin_spin_2.exe` `0x45a0dc`:
+            // `movsx eax, byte ptr ds:0x8721cc`,初值 0 写回 LET)。
+            56 => {
+                let mode = self
+                    .other
+                    .as_ref()
+                    .map(|s| i64::from(s.update_check_mode))
+                    .unwrap_or(0); // silent-ok: 非 v555 独立运行面时默认 0(关闭更新检查)
+                if let Some(target) = target {
+                    self.write_target(st, &target, &Value::Int(mode))?;
+                }
+            }
+            // 0x39(57):写入更新检查周期字节(`nekonin_spin_2.exe` `0x45a0c6`:
+            // `ds:0x8721cc = PINT as i8`,随后 `0x45c580` 写回 `yscfg.dat+0x5c`)。
+            // 沙盒/浏览器宿主不改写工程根目录的 `yscfg.dat`,内存态保真供 COM=56 读回。
+            57 => {
+                let mode = pints[0].unwrap_or(0) as i8; // silent-ok: 缺 PINT 与官方槽初值 0 一致
+                if let Some(state) = self.other.as_mut() {
+                    state.update_check_mode = mode;
+                }
             }
             // 0x50/0x51:渲染路径(D3D)标志,宿主渲染路径由平台决定。
             80 | 81 => {
@@ -524,9 +555,11 @@ impl Vm {
                 );
                 self.report_unimplemented_variant("PRODUCT", &format!("COM={com}"), &detail);
             }
-            // 官方处理体同样落空返回 0(实测 12/90/1001/20011..14):同型
-            // no-op。列在这里的 COM 不挂号;其余未知 COM 只报一次 Info,
-            // 保证新商业版的私有钩子不会“静默消失”。
+            // 90/1001 在已取证 555 二进制分发表中落空返回 0;
+            // 20011/20012(`nekonin_spin_2.exe` `0x459f18`/`0x459f0c`)置/清窗口失焦自动暂停
+            // 计时器标志 `ds:0x8723d8`,20013/20014(`0x459f02`->`0x45c788`/`0x459ef8`->`0x45c7d8`)
+            // 在模态对话框前后暂停/恢复内部 4 路计时器(内核逻辑时钟只在 tick 时推进,
+            // 失焦/模态等待期间本来就不推进,同型安全 no-op)。
             90 | 1001 | 20_011..=20_014 => {}
             _ => {
                 let key = format!("PRODUCT.COM={com}");

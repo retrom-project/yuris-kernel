@@ -77,12 +77,25 @@ impl Identity {
         engine_version: u32,
         with_icon: bool,
     ) -> Self {
+        Self::from_boot_with_codec(project, title_bytes, engine_version, with_icon, TextCodec::Cp932)
+    }
+
+    /// 使用工程有效文本编码解码 `yscfg.ybn` 标题(GBK/Big5/UTF-8 等本地化版本
+    /// 会改写 `yscfg.ybn` 标题字节);若该编码产生替代/私用区字符则回退 CP932。
+    #[must_use]
+    pub fn from_boot_with_codec(
+        project: &Project,
+        title_bytes: &[u8],
+        engine_version: u32,
+        with_icon: bool,
+        codec: TextCodec,
+    ) -> Self {
         let project_name = project
             .root()
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let game_title = decode_title(title_bytes);
+        let game_title = decode_title_with_codec(title_bytes, codec);
         let icon = if with_icon {
             load_icon(project.root())
         } else {
@@ -177,14 +190,23 @@ impl Identity {
     }
 }
 
-/// CP932 标题解码;去掉尾部 NUL/空白,空串视为缺失。
-fn decode_title(bytes: &[u8]) -> Option<String> {
+/// 按有效文本编码解码 `yscfg.ybn` 标题;若非 CP932 编码解码含替代字符/PUA
+/// 而 CP932 干净解码则回退 CP932(兼容"剧情已汉化但 yscfg 标题仍为日文"的包)。
+fn decode_title_with_codec(bytes: &[u8], codec: TextCodec) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
-    let text = TextCodec::Cp932
-        .decode(bytes, b"ysbin/yscfg.ybn")
-        .ok()?;
+    let clean = |s: &str| {
+        !s.contains('\u{FFFD}') && !s.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+    };
+    let primary = codec.decode(bytes, b"ysbin/yscfg.ybn").ok();
+    let text = match primary {
+        Some(ref s) if codec == TextCodec::Cp932 || clean(s) => s.clone(),
+        other => match TextCodec::Cp932.decode(bytes, b"ysbin/yscfg.ybn").ok() {
+            Some(cp) if clean(&cp) => cp,
+            cp => other.or(cp)?,
+        },
+    };
     let trimmed = text
         .trim_matches(|c: char| c == '\0' || c.is_whitespace())
         .to_string();
@@ -601,5 +623,35 @@ mod tests {
         for version in [1, 100, 200, 254] {
             assert!(!supported_engine_version(version), "{version} 应拒绝");
         }
+    }
+
+    #[test]
+    fn decode_title_respects_active_patch_codec_and_falls_back_to_cp932() {
+        // GBK "Demo /候鸟" (0xba 0xf2 = 候, 0xc4 0xf1 = 鸟):
+        // CP932 强行解码会产出半角片假名 + PUA 乱码,GBK 解码正确。
+        let gbk = b"Demo /\xba\xf2\xc4\xf1 ver1.0";
+        assert_eq!(
+            decode_title_with_codec(gbk, TextCodec::Gbk).as_deref(),
+            Some("Demo /候鸟 ver1.0")
+        );
+
+        // Big5 "繁體" (0xc1 0x63 = 繁, 0xc5 0xe9 = 體):
+        let big5 = b"\xc1\x63\xc5\xe9";
+        assert_eq!(
+            decode_title_with_codec(big5, TextCodec::Big5).as_deref(),
+            Some("繁體")
+        );
+
+        // 未汉化 yscfg 标题(CP932 日文 "猫忍えくすはーと" 含 0x82 0xa6 等 Big5 无效/私用码):
+        // 在 Big5 补丁配置下应自动回退 CP932,不产乱码。
+        let cp932_jp = b"\x94\x4c\x94\x45\x82\xa6\x82\xad\x82\xb7";
+        assert_eq!(
+            decode_title_with_codec(cp932_jp, TextCodec::Cp932).as_deref(),
+            Some("猫忍えくす")
+        );
+        assert_eq!(
+            decode_title_with_codec(cp932_jp, TextCodec::Big5).as_deref(),
+            Some("猫忍えくす")
+        );
     }
 }

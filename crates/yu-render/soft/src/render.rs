@@ -1121,7 +1121,7 @@ fn derive_filter_sig(
         }
         None => h.byte(0),
     }
-    if matches!(image.action, ImageAction::Resize) {
+    if matches!(image.action, ImageAction::Resize) || image.action.is_gradation() {
         h.opt_f64(image.x);
         h.opt_f64(image.y);
         h.opt_f64(image.x2);
@@ -2058,6 +2058,35 @@ fn apply_image_op(
             }
         }
         ImageAction::Other("sepia") => crate::imagefilters::apply_sepia(&mut texture),
+        ImageAction::Other("gradation1") => {
+            let set = image.set.as_ref().and_then(|v| v.as_int()).unwrap_or(0);
+            let set2 = image.set2.as_ref().and_then(|v| v.as_int()).unwrap_or(0);
+            crate::imagefilters::apply_gradation(
+                &mut texture,
+                1,
+                set,
+                set2,
+                image.x,
+                image.y,
+                image.x2,
+                image.y2,
+            );
+        }
+        ImageAction::Other("gradation2") => {
+            let set = image.set.as_ref().and_then(|v| v.as_int()).unwrap_or(0);
+            let set2 = image.set2.as_ref().and_then(|v| v.as_int()).unwrap_or(0);
+            crate::imagefilters::apply_gradation(
+                &mut texture,
+                2,
+                set,
+                set2,
+                image.x,
+                image.y,
+                image.x2,
+                image.y2,
+            );
+        }
+        ImageAction::Other("gradation_noop") => {}
         _ => return Err("gfx.imageop.unsupported".to_string()),
     }
     let meta = LazyMeta::new();

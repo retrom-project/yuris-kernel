@@ -748,3 +748,82 @@ fn script_statics_declare_unreachable_int_at_load() {
         "装载期 INT 必须已声明且初值为 7(运行路径跳过了声明)"
     );
 }
+
+/// v555 `PRODUCT[COM=56/57]` 更新检查周期读写与 `COM=27/28/20011..20014` 对齐桩。
+///
+/// REA `nekonin_spin_2.exe`:
+/// - `COM=56` (`0x45a0dc`): 读 `ds:0x8721cc` (初值 0) 写回 `LET`;
+/// - `COM=57` (`0x45a0c6`): 将 `PINT as i8` 写入 `ds:0x8721cc`;
+/// - `COM=27/28` (`0x45a2ed`/`0x45a2e1`): 影片期重绘旁路标志 `ds:0x87244c = 1/0`;
+/// - `COM=20011..20014` (`0x459f18`/`0x459f0c`/`0x45c788`/`0x45c7d8`): 窗口失焦/模态计时器暂停。
+#[test]
+fn product_com56_57_roundtrips_and_com27_28_20011_20014_have_no_unimplemented() {
+    let mut b = ProjectBuilder::new();
+    b.ysc_version = 555;
+    b.commands.push((
+        "PRODUCT",
+        vec![("COM", 1, 0), ("LET", 0, 0), ("PINT", 1, 0)],
+    ));
+    let op_product = (b.commands.len() - 1) as u8;
+    let sys = b.sysvars.len() as u16;
+    b.vars = vec![
+        VarSpec {
+            kind: 1,
+            group: 0,
+            script_id: 0,
+            var_id: sys,
+            value_type: 1,
+            dims: vec![],
+            init: Init::Int(-1),
+        },
+        VarSpec {
+            kind: 1,
+            group: 0,
+            script_id: 0,
+            var_id: sys + 1,
+            value_type: 1,
+            dims: vec![],
+            init: Init::Int(-1),
+        },
+    ];
+    b.labels = vec![("SYSTEM_START", 0, 0, 0)];
+    b.entry(0, 0);
+    b.scripts = vec![vec![
+        // 初始 COM=56 -> 写 0 到 @sys
+        GroupSpec::new(op_product)
+            .window(0, ex::i8_(56))
+            .window(1, ex::r#ref(0x40, sys)),
+        // COM=57 PINT=2
+        GroupSpec::new(op_product)
+            .window(0, ex::i8_(57))
+            .window(2, ex::i8_(2)),
+        // 再次 COM=56 -> 读回 2 到 @(sys+1)
+        GroupSpec::new(op_product)
+            .window(0, ex::i8_(56))
+            .window(1, ex::r#ref(0x40, sys + 1)),
+        // COM=27, 28, 20011..=20014 均不应报 Unimplemented / Recoverable
+        GroupSpec::new(op_product).window(0, ex::i8_(27)),
+        GroupSpec::new(op_product).window(0, ex::i8_(28)),
+        GroupSpec::new(op_product).window(0, ex::i16_(20011)),
+        GroupSpec::new(op_product).window(0, ex::i16_(20012)),
+        GroupSpec::new(op_product).window(0, ex::i16_(20013)),
+        GroupSpec::new(op_product).window(0, ex::i16_(20014)),
+        GroupSpec::new(OP_END),
+    ]];
+    let mut vm = boot(b);
+    vm.install_other_runtime();
+    let report = vm.tick_at(0, &no_input());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        vm.store().read(VarRef::new(VarSpace::At, sys), &[]).unwrap(),
+        Value::Int(0),
+        "COM=56 初值应为 0"
+    );
+    assert_eq!(
+        vm.store()
+            .read(VarRef::new(VarSpace::At, sys + 1), &[])
+            .unwrap(),
+        Value::Int(2),
+        "COM=57 写入 2 后 COM=56 应读回 2"
+    );
+}

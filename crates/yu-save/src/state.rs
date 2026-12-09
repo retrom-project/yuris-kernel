@@ -1634,13 +1634,15 @@ impl SaveState {
         })
     }
 
-    /// `FILEACT`:手册 `file/fileact.html`。已实现 COPY / DELETE(FILE 存档
+    /// `FILEACT`:手册 `file/fileact.html`。已实现 CREATE(FOLDER 递归建目录,
+    /// REA `nekonin.exe` `0x43dc4a`->`0x43ec08`) / COPY / DELETE(FILE 存档
     /// 或 FOLDER 空文件夹);EXEC 拒绝;图层导出(BMP/PNG/JPG+ID)仍缺,
     /// 需 gfx 提供图层像素导出面。
     fn apply_fileact(&mut self, frame: u64, args: &[(String, &Value)]) {
         let mut file: Option<String> = None;
         let mut file2: Option<String> = None;
         let mut folder: Option<String> = None;
+        let mut create = false;
         let mut copy = false;
         let mut delete = false;
         let mut exec = false;
@@ -1663,6 +1665,7 @@ impl SaveState {
                         folder = Some(decode_name(bytes));
                     }
                 }
+                "CREATE" => create = flag(value),
                 "COPY" => copy = flag(value),
                 "DELETE" => delete = flag(value),
                 "EXEC" => {
@@ -1697,6 +1700,9 @@ impl SaveState {
                 "FILEACT",
             ));
         }
+        if create {
+            self.fileact_create_dir(frame, folder.as_deref());
+        }
         if copy {
             self.fileact_copy(frame, file.as_deref(), file2.as_deref());
         }
@@ -1705,6 +1711,57 @@ impl SaveState {
                 self.fileact_delete_dir(frame, &folder);
             } else {
                 self.fileact_delete_file(frame, file.as_deref());
+            }
+        }
+    }
+
+    fn fileact_create_dir(&mut self, frame: u64, folder: Option<&str>) {
+        let Some(folder) = folder else {
+            self.push_diag(error::at_command(
+                error::recoverable(code::ARG_MISSING, "FILEACT[CREATE] 缺 FOLDER"),
+                frame,
+                "FILEACT",
+            ));
+            return;
+        };
+        if !self.writable {
+            self.push_diag(error::at_command(
+                error::unimplemented(
+                    code::WRITE_REFUSED,
+                    format!("FILEACT[CREATE FOLDER {folder}] 拒绝:当前 save 根为只读观察模式"),
+                ),
+                frame,
+                "FILEACT",
+            ));
+            return;
+        }
+        let path = match self.confined_path(folder) {
+            Ok(p) => p,
+            Err(diag) => {
+                self.push_diag(error::at_command(diag, frame, "FILEACT"));
+                return;
+            }
+        };
+        match self.fs.create_dir_all(&path) {
+            Ok(()) => {
+                self.push_diag(error::at_command(
+                    error::verbose(
+                        code::FILE_WRITE,
+                        format!("FILEACT[CREATE] 已建目录 {folder}"),
+                    ),
+                    frame,
+                    "FILEACT",
+                ));
+            }
+            Err(e) => {
+                self.push_diag(error::at_command(
+                    error::recoverable(
+                        code::FILE_WRITE,
+                        format!("FILEACT[CREATE] 建目录失败 {folder}: {e}"),
+                    ),
+                    frame,
+                    "FILEACT",
+                ));
             }
         }
     }
@@ -3640,4 +3697,113 @@ fn refresh_flushed_slot_updates_incrementally_and_falls_back_on_uppercase_case_f
     state.flush("SAVE0001.SD").unwrap();
     assert_eq!(*list_calls.lock().unwrap(), lists_after_first + 1);
     assert_eq!(state.slots().count(), 2);
+}
+
+/// `FILEACT[CREATE=1 FOLDER=...]` 递归创建存档根目录下的子目录(REA `nekonin.exe`
+/// `0x43dc4a` -> `0x43ec08`),并遵守只读/越界安全边界。
+#[test]
+fn fileact_create_folder_creates_dir_and_enforces_confine_and_writable() {
+    use std::sync::{Arc, Mutex};
+
+    struct MemDirFs {
+        dirs: Arc<Mutex<Vec<PathBuf>>>,
+    }
+    impl crate::SaveFs for MemDirFs {
+        fn read(&self, _p: &Path) -> std::io::Result<Vec<u8>> {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+        fn write(&self, _p: &Path, _b: &[u8]) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn copy(&self, _f: &Path, _t: &Path) -> std::io::Result<u64> {
+            Ok(0)
+        }
+        fn remove_file(&self, _p: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn remove_dir(&self, _p: &Path) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn exists(&self, p: &Path) -> bool {
+            self.dirs.lock().unwrap().iter().any(|d| d == p)
+        }
+        fn list(&self, _d: &Path) -> std::io::Result<Vec<crate::FsEntry>> {
+            Ok(Vec::new())
+        }
+        fn create_dir_all(&self, p: &Path) -> std::io::Result<()> {
+            self.dirs.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        }
+        fn canonicalize(&self, _p: &Path) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    let dirs = Arc::new(Mutex::new(Vec::new()));
+    let mut state = SaveState::with_fs(
+        Path::new("/save"),
+        true,
+        SaveFsHandle::new(MemDirFs {
+            dirs: Arc::clone(&dirs),
+        }),
+    );
+    let one = Value::Int(1);
+    let root_folder = Value::Str(b"/save".to_vec());
+    let sub_folder = Value::Str(b"nested/sub".to_vec());
+    let escape = Value::Str(b"../escape".to_vec());
+
+    state.apply_fileact(
+        1,
+        &[
+            ("CREATE".to_string(), &one),
+            ("FOLDER".to_string(), &root_folder),
+        ],
+    );
+    state.apply_fileact(
+        2,
+        &[
+            ("CREATE".to_string(), &one),
+            ("FOLDER".to_string(), &sub_folder),
+        ],
+    );
+    let created = dirs.lock().unwrap().clone();
+    assert_eq!(created, vec![PathBuf::from("/save"), PathBuf::from("/save/nested/sub")]);
+    assert!(
+        state
+            .take_diags()
+            .iter()
+            .all(|d| d.severity == yu_log::Severity::Verbose),
+        "正常建目录不应产出错误诊断"
+    );
+
+    // 越界目录被拒绝
+    state.apply_fileact(
+        3,
+        &[
+            ("CREATE".to_string(), &one),
+            ("FOLDER".to_string(), &escape),
+        ],
+    );
+    let diags = state.take_diags();
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code, code::PATH_ESCAPE);
+
+    // 只读模式被拒绝
+    let mut ro = SaveState::with_fs(
+        Path::new("/save"),
+        false,
+        SaveFsHandle::new(MemDirFs {
+            dirs: Arc::new(Mutex::new(Vec::new())),
+        }),
+    );
+    ro.apply_fileact(
+        4,
+        &[
+            ("CREATE".to_string(), &one),
+            ("FOLDER".to_string(), &sub_folder),
+        ],
+    );
+    let ro_diags = ro.take_diags();
+    assert_eq!(ro_diags.len(), 1);
+    assert_eq!(ro_diags[0].code, code::WRITE_REFUSED);
 }

@@ -316,6 +316,15 @@ impl ImageAction {
         matches!(self, Self::Other("meido"))
     }
 
+    /// `GRADATION`:v555 线性 alpha 渐变(REA `nekonin3.exe` `0x42dfa0` /
+    /// `nekonin_spin_2.exe` `0x42e694`:`1`=水平 X 渐变、`2`=垂直 Y 渐变)。
+    pub fn is_gradation(&self) -> bool {
+        matches!(
+            self,
+            Self::Other("gradation1" | "gradation2" | "gradation_noop")
+        )
+    }
+
     /// **纯颜色**滤镜(`MEIDO`/`SAIDO`/`AKARUSA`/`MONO`/`SEPIA`)。
     ///
     /// 这几个动作只做逐通道线性变换(`out = in × gain/128`),**不改变像素
@@ -367,6 +376,9 @@ impl ImageAction {
                     | "raster2"
                     | "raster3"
                     | "rotation2"
+                    | "gradation1"
+                    | "gradation2"
+                    | "gradation_noop"
             )
         )
     }

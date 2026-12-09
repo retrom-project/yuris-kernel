@@ -160,6 +160,7 @@ fn command_list() -> Vec<FmtCommand> {
                 "RIGHT",
                 "TOP",
                 "BOTTOM",
+                "GRADATION",
             ],
         ),
         string_cmd("CGEND", &["ID", "IDNO"]),
@@ -278,6 +279,12 @@ fn command_list() -> Vec<FmtCommand> {
             ],
         ),
         cmd("TEXT", &["ID", "OUTPUTMODE"]),
+        string_cmd("MENU", &["ID", "NAME", "Z", "E", "A", "CHECK", "CODE"]),
+        string_cmd("MENUEND", &["ID"]),
+        string_cmd(
+            "MENUINFO",
+            &["LET", "ID", "NAME", "EXIST", "Z", "E", "A", "CHECK", "CODE"],
+        ),
     ]
 }
 

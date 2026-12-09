@@ -265,8 +265,18 @@ pub fn read(vm: &Vm, st: &ExecState, var: VarRef, indices: &[i64]) -> Result<Val
         }
 
         // ---- 输入(手册 `basic/input.html`) -------------------------------
-        // 按键/鼠标 = **带符号帧计数器**(本 crate `input` 模块)。
-        _ if name.starts_with("_KEY_") || name.starts_with("_MOUSE_") => {
+        // `@_PAD_NUMBER`:已连接手柄数(REA v555 `nekonin.exe` 跳表 `0x5778a0`
+        // id=143 -> `0x448236` -> `0x448ca0` 读 `ds:0x833ff0`;无手柄连接恒 0)。
+        "_PAD_NUMBER" => Ok(Value::Int(0)),
+        // 按键/鼠标/手柄 = **带符号帧计数器**(本 crate `input` 模块)。
+        // 手柄读侧 `_PAD_*`/`_PADNUM_*` 的 REA 锚点(v555 `nekonin.exe`):
+        // `0x44818e`(方向 0x180+pad*36+dir)、`0x44812e`(钮 0x184+pad*36+btn)、
+        // `0x4480df`/`0x44807f`(计数表 `0x66e100`)。
+        _ if name.starts_with("_KEY_")
+            || name.starts_with("_MOUSE_")
+            || name.starts_with("_PAD_")
+            || name.starts_with("_PADNUM_") =>
+        {
             read_button(vm, name, indices, var.id)
         }
         // 手册:`@_KEYNUM_～ / @_MOUSENUM_～` = 押された回数。
@@ -415,9 +425,12 @@ fn read_button(vm: &Vm, name: &str, indices: &[i64], id: u16) -> Result<Value, y
         _ => {}
     }
     let button = name.trim_start_matches('_');
-    // 手柄钮:码 = `384 + n*36 + …`(REA case 0x114/0x118)。手柄无宿主注入
+    // 手柄钮:码 = `384 + n*36 + …`(REA case 0x114/0x118/0x19a/0x19e)。手柄无宿主注入
     // ⇒ 计数器恒 0(从未按过,与「未出现的键不参与」同一约定)。
-    if let Some(rest) = button.strip_prefix("PAD_") {
+    if let Some(rest) = button
+        .strip_prefix("PADNUM_")
+        .or_else(|| button.strip_prefix("PAD_"))
+    {
         let is_num = name.starts_with("_PADNUM_");
         return match (rest, indices) {
             ("UP", [n]) | ("DOWN", [n]) | ("LEFT", [n]) | ("RIGHT", [n]) => {
@@ -433,6 +446,20 @@ fn read_button(vm: &Vm, name: &str, indices: &[i64], id: u16) -> Result<Value, y
             ("BUTTON", [n, m]) => {
                 let code = crate::input::pad_button_code(*n, *m);
                 Ok(Value::Int(vm.input().pad_counter(code, is_num)))
+            }
+            // 0.255 ABI 的 `_PAD_BUTTON1..32(n)` / `_PADNUM_BUTTON1..32(n)`。
+            (btn, [n]) if btn.starts_with("BUTTON") => {
+                if let Ok(num) = btn["BUTTON".len()..].parse::<i64>() {
+                    if (1..=32).contains(&num) {
+                        let code = crate::input::pad_button_code(*n, num - 1);
+                        return Ok(Value::Int(vm.input().pad_counter(code, is_num)));
+                    }
+                }
+                Err(diag::fatal(
+                    code::rt::SYSVAR_UNIMPLEMENTED,
+                    Boundary::Script,
+                    format!("{name}:下标形态不符(手柄需要 [n] 或 [n,m])"),
+                ))
             }
             _ => Err(diag::fatal(
                 code::rt::SYSVAR_UNIMPLEMENTED,

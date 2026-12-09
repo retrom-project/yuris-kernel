@@ -114,10 +114,11 @@ pub enum HandlerKind {
     Fileinfo,
     /// `MATH3D`:ERIS 专用 3D 投影(精灵坐标/缩放);REA `0x448900`。
     Math3d,
-    /// 图形/字体/窗口只读查询(`LET` 同步写回,需 `GraphicsHost`)。
+    /// 图形/字体/窗口/菜单只读查询(`LET` 同步写回,需 `GraphicsHost`)。
     Cginfo,
     Fontinfo,
     Windowinfo,
+    Menuinfo,
     /// `MOVIE`:全屏影片(状态机 + 宿主播放端口;REA `0x44b134`)。
     Movie,
     /// `MOVIEEND`:退出影片模式(REA `0x44b9d8`)。
@@ -358,6 +359,7 @@ pub fn build_handler_table(
                 "CGINFO" => HandlerKind::Cginfo,
                 "FONTINFO" => HandlerKind::Fontinfo,
                 "WINDOWINFO" => HandlerKind::Windowinfo,
+                "MENUINFO" => HandlerKind::Menuinfo,
                 "TEXT" => HandlerKind::Text,
                 "_" => HandlerKind::TextOut,
                 "WORD" => HandlerKind::Word,
@@ -646,6 +648,7 @@ impl Vm {
             HandlerKind::Cginfo => self.op_info(st, cmd, "CGINFO"),
             HandlerKind::Fontinfo => self.op_info(st, cmd, "FONTINFO"),
             HandlerKind::Windowinfo => self.op_info(st, cmd, "WINDOWINFO"),
+            HandlerKind::Menuinfo => self.op_info(st, cmd, "MENUINFO"),
             HandlerKind::Ymvinfo => self.op_info(st, cmd, "YMVINFO"),
             HandlerKind::Ymv => self.op_ymv(st, cmd),
             HandlerKind::Movie => self.op_movie(st, cmd),
@@ -752,8 +755,8 @@ impl Vm {
                 self.emit_domain_borrowed(domain, &cmd.name, args);
                 // Graphics/Window 已由同步宿主消费时不再挂号;声音域同理。
                 // 菜单域:MENU/MENUEND 由 gfx 的菜单层状态机消费
-                // (手册 `menu/menu.html`/`menuend.html`);MENUACT/MENUINFO
-                // 尚未接线,仍显式挂号(不按域整体吞掉)。
+                // (手册 `menu/menu.html`/`menuend.html`),MENUINFO 走
+                // `HandlerKind::Menuinfo` 同步查询;MENUACT 尚未接线,仍显式挂号。
                 let handled = (self.graphics_host.is_some()
                     && matches!(domain, Domain::Graphics | Domain::Window))
                     || (self.graphics_host.is_some()

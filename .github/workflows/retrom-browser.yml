@@ -3,7 +3,6 @@ on:
   pull_request:
     branches: [retrom/v0.5.9]
   push:
-    branches: [retrom/v0.5.9]
     tags: [retrom-core-v0.5.9-r*]
 permissions:
   contents: read
@@ -42,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" = tag ]]; then
-            git branch retrom/v0.5.9 origin/retrom/v0.5.9
+            git branch -f retrom/v0.5.9 origin/retrom/v0.5.9
             raw_tag_ref="refs/retrom-release/$GITHUB_REF_NAME"
             git fetch --no-tags origin "refs/tags/$GITHUB_REF_NAME:$raw_tag_ref"
             RETROM_RELEASE_TAG_REF="$raw_tag_ref" python3 tools/build_retrom_release.py "$RUNNER_TEMP/release" "$GITHUB_REF_NAME"

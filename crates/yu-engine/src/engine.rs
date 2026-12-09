@@ -4068,11 +4068,12 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
     }
     // 游戏身份(窗口标题/图标/版本;宿主变量,不参与 VM 语义)。
     // 游戏名与 YU-RIS 版本都取自刚装载的表(数据自证),图标可选读 exe。
-    let identity = crate::identity::Identity::from_boot(
+    let identity = crate::identity::Identity::from_boot_with_codec(
         project,
         &vm.tables().boot.config.title,
         vm.tables().boot.yscm.version,
         opts.with_icon,
+        patch_profile.text_default,
     );
     log::info!(target: "yu-cli::engine", "identity: {}", identity.summary());
     log::info!(
