@@ -141,8 +141,9 @@ function stepFrame(now) {
     presentFrame();
     frames += 1;
     pollDialogs();
-    post({type: "status", ...store.status(), frames});
-    if (code !== 0) {
+    const exiting = code !== 0;
+    post({type: "status", ...store.status(Date.now(), exiting), frames});
+    if (exiting) {
       stopped = true;
       post({type: "exit"});
       return;
@@ -230,8 +231,9 @@ async function start(message) {
   presentFrame();
   frames += 1;
   pollDialogs();
-  post({type: "started", ...store.status(), frames});
-  if (code !== 0) {
+  const exiting = code !== 0;
+  post({type: "started", ...store.status(Date.now(), exiting), frames});
+  if (exiting) {
     stopped = true;
     post({type: "exit"});
   } else if (!stopped) {
