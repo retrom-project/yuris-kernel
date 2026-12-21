@@ -1,5 +1,6 @@
 // Retrom additions: GPL-3.0-or-later. Range transport only; no downloader or resource cache.
 import init, {WebEngine} from "../../build/retrom/pkg/yu_host_retrom.js";
+import {parsePendingDialogs} from "./dialogs.mjs";
 import {SaveStore} from "./save-store.mjs";
 
 let wasm, engine, canvas, ctx, store, state, data;
@@ -116,20 +117,16 @@ function scheduleNextFrame() {
 
 function pollDialogs() {
   const raw = engine.pending_dialogs_json();
-  if (!raw) {
+  const list = parsePendingDialogs(raw);
+  if (list.length === 0) {
     activeDialogId = null;
     return;
   }
-  try {
-    const list = JSON.parse(raw);
-    if (Array.isArray(list) && list.length > 0) {
-      const first = list[0];
-      if (first && first.id !== activeDialogId) {
-        activeDialogId = first.id;
-        post({type: "dialog", dialog: first});
-      }
-    }
-  } catch {}
+  const first = list[0];
+  if (first && first.id !== activeDialogId) {
+    activeDialogId = first.id;
+    post({type: "dialog", dialog: first});
+  }
 }
 
 function stepFrame(now) {

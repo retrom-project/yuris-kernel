@@ -159,7 +159,7 @@ export async function create(options) {
         } else if (message.type === "exit") {
           onExit?.();
         } else if (message.type === "dialog") {
-          void showDialog(message.dialog, command).catch(failure);
+          void showDialog(message.dialog, command, canvas).catch(failure);
         }
       };
     });

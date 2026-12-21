@@ -21,7 +21,7 @@ use present::WebPresenter;
 use wasm_bindgen::prelude::*;
 use yu_engine::engine::{AudioOut, Backend, Engine, EngineOptions, FontChoice};
 use yu_engine::host_paths::HostPathOverrides;
-use yu_engine::host_ui::{self, HostDialog};
+use yu_engine::host_ui::{self, HostDialog, HostDialogAnswer};
 use yu_engine::patch::PatchSelection;
 use yu_engine::project::{Project, RemoteFileEntry, RemoteProjectFs};
 use yu_render_core::Surface;
@@ -1328,11 +1328,11 @@ impl WebEngine {
     }
 
     pub fn answer_dialog(&mut self, id: u64, button: i32, text: Option<String>) {
-        let _ = self.engine.answer_dialog(
+        let _ = self.engine.answer_host_dialog(&HostDialogAnswer {
             id,
-            button.max(1) as u8,
-            text.as_deref().map(str::as_bytes),
-        );
+            button: button.max(1) as u8,
+            input_text: text,
+        });
     }
 
     pub fn diagnostics(&mut self) -> String {
