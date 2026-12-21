@@ -332,6 +332,29 @@ impl Segments {
         Ok(segs)
     }
 
+    /// Resolve a parameter payload slice `(offset, size)` within `args_data`,
+    /// or for V5 scripts with third-party patched EOF-appended strings, within
+    /// the unencrypted `trailing` region right after `line_numbers` (matching
+    /// the official Windows engine's flat file buffer addressing).
+    #[must_use]
+    pub fn param_slice(&self, offset: usize, size: usize) -> Option<&[u8]> {
+        let end = offset.checked_add(size)?;
+        if end <= self.args_data.len() {
+            return Some(&self.args_data[offset..end]);
+        }
+        if matches!(self.layout, Layout::V5) && !self.trailing.is_empty() {
+            let tail_base = self.args_data.len().checked_add(self.line_numbers.len())?;
+            if offset >= tail_base {
+                let rel = offset - tail_base;
+                let rel_end = rel.checked_add(size)?;
+                if rel_end <= self.trailing.len() {
+                    return Some(&self.trailing[rel..rel_end]);
+                }
+            }
+        }
+        None
+    }
+
     /// 与密钥无关的结构自检;失败按错误密钥上报 `fmt.ybn.key`。
     ///
     /// 依据:0.495 `FUN_004518e9` 以头 count 读取每条指令的 `argc`,
@@ -379,10 +402,7 @@ impl Segments {
                 self.args_index[at + 8..at + 12].try_into().unwrap(),
             ) as usize;
             if ty != 0 && size > 0 {
-                let fits = offset
-                    .checked_add(size)
-                    .is_some_and(|v| v <= self.args_data.len());
-                if !fits {
+                if self.param_slice(offset, size).is_none() {
                     return Err(key_suspect(
                         origin,
                         format!(
@@ -860,4 +880,57 @@ fn key_suspect(origin: &[u8], detail: String) -> Diag {
     Diag::fatal(code::YBN_KEY, Boundary::Format)
         .at_data(origin, 0)
         .with_detail(format!("{detail}(结构自检失败,疑似密钥不符)"))
+}
+
+#[cfg(test)]
+mod trailing_tests {
+    use super::*;
+
+    #[test]
+    fn v5_accepts_unencrypted_eof_appended_param_and_rejects_out_of_bounds() {
+        let key = [0x76, 0x03, 0x3b, 0x26];
+        let mut inst = vec![0x67, 0x01, 0x00, 0x00]; // 1 inst, argc=1
+        let args_data = b"B\x01\x00\x00".to_vec(); // s3 = 4
+        let line_numbers = 1u32.to_le_bytes().to_vec(); // s4 = 4
+        let trailing = b"M\x07\x00\"hello\"".to_vec(); // appended unencrypted at offset s3 + s4 = 8
+        let mut args_index = Vec::new();
+        args_index.extend_from_slice(&1u16.to_le_bytes()); // id
+        args_index.extend_from_slice(&3u16.to_le_bytes()); // ty != 0
+        args_index.extend_from_slice(&(trailing.len() as u32).to_le_bytes()); // size
+        args_index.extend_from_slice(&((args_data.len() + line_numbers.len()) as u32).to_le_bytes()); // offset
+
+        let mut enc_inst = inst.clone();
+        let mut enc_idx = args_index.clone();
+        let mut enc_data = args_data.clone();
+        let mut enc_lines = line_numbers.clone();
+        xor_segment(&mut enc_inst, &key);
+        xor_segment(&mut enc_idx, &key);
+        xor_segment(&mut enc_data, &key);
+        xor_segment(&mut enc_lines, &key);
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"YSTB");
+        raw.extend_from_slice(&481u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&(enc_inst.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(enc_idx.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(enc_data.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&(enc_lines.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&enc_inst);
+        raw.extend_from_slice(&enc_idx);
+        raw.extend_from_slice(&enc_data);
+        raw.extend_from_slice(&enc_lines);
+        raw.extend_from_slice(&trailing);
+
+        let segs = Segments::decrypt(&raw, &key, b"yst00028.ybn").expect("EOF-appended param valid");
+        assert_eq!(segs.param_slice(8, trailing.len()), Some(trailing.as_slice()));
+        assert_eq!(segs.param_slice(4, 2), None, "offset inside line_numbers must be rejected");
+        assert_eq!(segs.param_slice(8, trailing.len() + 1), None, "past EOF must be rejected");
+        // Wrong key still fails self_check.
+        assert!(Segments::decrypt(&raw, &[0x11, 0x22, 0x33, 0x44], b"yst00028.ybn").is_err());
+        // Byte-exact roundtrip preserved.
+        assert_eq!(segs.encrypt(481, &key), raw);
+        let _ = &mut inst;
+    }
 }
