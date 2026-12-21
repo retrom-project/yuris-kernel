@@ -558,6 +558,9 @@ impl WebSaveFs {
         for (idx, (path, size)) in game_files.iter().enumerate() {
             let norm = path.replace('\\', "/").trim_start_matches('/').to_string();
             let lower = norm.to_ascii_lowercase();
+            if lower.split('/').any(|seg| seg == ".retrom") {
+                continue;
+            }
             let mut cur = lower.as_str();
             while let Some((parent, _)) = cur.rsplit_once('/') {
                 if parent.is_empty() {
@@ -920,9 +923,62 @@ fn is_surface_visible(surface: &Surface) -> bool {
     false
 }
 
+const OVERLAY_FONT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+fn normalize_rel_path(raw: &str) -> Option<String> {
+    let norm = raw.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| *p == "." || *p == ".." || p.contains(':'))
+    {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// Validates that `overlay_font_path` points to an existing non-empty file
+/// (`<= 64 MiB`) inside one of the active `overlay_roots`.
+fn resolve_overlay_font_entry(
+    game_files: &[(String, u64)],
+    overlay_roots: &[String],
+    overlay_font_path: &str,
+) -> Result<(String, usize), String> {
+    let norm_font = normalize_rel_path(overlay_font_path)
+        .ok_or_else(|| "YURIS_OVERLAY_FONT_PATH_INVALID".to_string())?;
+    let font_lower = norm_font.to_ascii_lowercase();
+    let in_active_overlay = overlay_roots.iter().any(|root| {
+        normalize_rel_path(root).is_some_and(|norm_root| {
+            let prefix = format!("{}/", norm_root.to_ascii_lowercase());
+            font_lower.starts_with(&prefix)
+        })
+    });
+    if !in_active_overlay {
+        return Err("YURIS_OVERLAY_FONT_OUTSIDE_OVERLAY".to_string());
+    }
+    let found = game_files.iter().find_map(|(path, size)| {
+        let norm = normalize_rel_path(path)?;
+        if norm.eq_ignore_ascii_case(&norm_font) {
+            Some((path.clone(), *size))
+        } else {
+            None
+        }
+    });
+    let Some((exact_path, size)) = found else {
+        return Err("YURIS_OVERLAY_FONT_MISSING".to_string());
+    };
+    if size == 0 || size > OVERLAY_FONT_MAX_BYTES {
+        return Err("YURIS_OVERLAY_FONT_SIZE_INVALID".to_string());
+    }
+    let len = usize::try_from(size).map_err(|_| "YURIS_OVERLAY_FONT_SIZE_INVALID".to_string())?;
+    Ok((exact_path, len))
+}
+
 #[wasm_bindgen]
 impl WebEngine {
     #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         files_js: JsValue,
         restore_js: JsValue,
@@ -930,6 +986,8 @@ impl WebEngine {
         patch_kind: &str,
         sample_rate: u32,
         canvas_js: JsValue,
+        overlay_roots_js: JsValue,
+        overlay_font_path: Option<String>,
     ) -> Result<WebEngine, JsValue> {
         #[cfg(target_arch = "wasm32")]
         yu_log::clock::set_live_clock_us(wasm_live_clock_us);
@@ -964,9 +1022,36 @@ impl WebEngine {
             restore_files.push((path, bytes));
         }
 
+        let mut overlay_roots: Vec<String> = Vec::new();
+        if Array::is_array(&overlay_roots_js) {
+            for item in Array::from(&overlay_roots_js).iter() {
+                if let Some(root) = item.as_string() {
+                    if !root.trim().is_empty() {
+                        overlay_roots.push(root);
+                    }
+                }
+            }
+        }
+
         let remote_fs = Arc::new(RemoteRangeFs::new(&game_files));
-        let project = Project::from_remote(remote_entries, remote_fs)
-            .map_err(|e| JsValue::from_str(&format!("YURIS_PROJECT_FAILED: {e}")))?;
+        let project = Project::from_remote_with_overlays(
+            remote_entries,
+            Arc::clone(&remote_fs) as Arc<dyn RemoteProjectFs>,
+            &overlay_roots,
+        )
+        .map_err(|e| JsValue::from_str(&format!("YURIS_PROJECT_FAILED: {e}")))?;
+
+        let overlay_font_bytes = match overlay_font_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(path) => {
+                let (exact_path, len) = resolve_overlay_font_entry(&game_files, &overlay_roots, path)
+                    .map_err(|e| JsValue::from_str(&e))?;
+                let bytes = remote_fs
+                    .read_range(&exact_path, 0, len)
+                    .map_err(|e| JsValue::from_str(&format!("YURIS_OVERLAY_FONT_READ_FAILED: {e}")))?;
+                Some(bytes)
+            }
+            None => None,
+        };
 
         let save_fs = WebSaveFs::new("/save", restore_files, &game_files);
         let patch = PatchSelection::parse(patch_kind)
@@ -997,7 +1082,14 @@ impl WebEngine {
         };
         opts.tuning.prefetch = false;
         opts.tuning.font_fallback = true;
-        if !font_bytes.is_empty() {
+        if let Some(overlay_font) = overlay_font_bytes {
+            opts.font_bytes.push(overlay_font);
+            if !font_bytes.is_empty() {
+                opts.font_bytes.push(font_bytes.to_vec());
+            }
+            opts.font = FontChoice::HostFont(0);
+            opts.font_lock = true;
+        } else if !font_bytes.is_empty() {
             opts.font_bytes = vec![font_bytes.to_vec()];
             opts.font = FontChoice::HostFont(0);
         }
@@ -1525,5 +1617,55 @@ mod tests {
         assert_eq!(reader.read(&mut buf).unwrap(), 0);
         assert!(reader.seek(SeekFrom::Start(0)).is_ok());
         assert!(reader.seek(SeekFrom::Current(-1)).is_err());
+    }
+
+    #[test]
+    fn resolve_overlay_font_validates_active_overlay_and_bounds() {
+        let files = vec![
+            ("pac/bn.ypf".to_string(), 1024),
+            (".retrom/patches/cn/Relirium.ttf".to_string(), 4096),
+            (".retrom/patches/cn/empty.ttf".to_string(), 0),
+            (
+                ".retrom/patches/cn/huge.ttf".to_string(),
+                OVERLAY_FONT_MAX_BYTES + 1,
+            ),
+            ("base.ttf".to_string(), 2048),
+        ];
+        let active = vec![".retrom/patches/cn".to_string()];
+
+        assert_eq!(
+            resolve_overlay_font_entry(&files, &active, ".retrom/patches/cn/relirium.ttf")
+                .unwrap(),
+            (".retrom/patches/cn/Relirium.ttf".to_string(), 4096)
+        );
+        assert_eq!(
+            resolve_overlay_font_entry(&files, &[], ".retrom/patches/cn/Relirium.ttf")
+                .unwrap_err(),
+            "YURIS_OVERLAY_FONT_OUTSIDE_OVERLAY"
+        );
+        assert_eq!(
+            resolve_overlay_font_entry(&files, &active, "base.ttf").unwrap_err(),
+            "YURIS_OVERLAY_FONT_OUTSIDE_OVERLAY"
+        );
+        assert_eq!(
+            resolve_overlay_font_entry(&files, &active, ".retrom/patches/cn/../base.ttf")
+                .unwrap_err(),
+            "YURIS_OVERLAY_FONT_PATH_INVALID"
+        );
+        assert_eq!(
+            resolve_overlay_font_entry(&files, &active, ".retrom/patches/cn/empty.ttf")
+                .unwrap_err(),
+            "YURIS_OVERLAY_FONT_SIZE_INVALID"
+        );
+        assert_eq!(
+            resolve_overlay_font_entry(&files, &active, ".retrom/patches/cn/huge.ttf")
+                .unwrap_err(),
+            "YURIS_OVERLAY_FONT_SIZE_INVALID"
+        );
+        assert_eq!(
+            resolve_overlay_font_entry(&files, &active, ".retrom/patches/cn/missing.ttf")
+                .unwrap_err(),
+            "YURIS_OVERLAY_FONT_MISSING"
+        );
     }
 }

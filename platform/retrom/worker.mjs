@@ -176,6 +176,8 @@ async function start(message) {
     message.patchKind || "auto",
     message.sampleRate || 48000,
     canvas,
+    Array.isArray(message.overlayRoots) ? message.overlayRoots : [],
+    message.overlayFontPath || null,
   );
   usesGpu = Boolean(engine.uses_gpu());
   lastWidth = engine.width();

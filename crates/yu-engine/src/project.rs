@@ -45,22 +45,76 @@ pub trait RemoteProjectFs: Send + Sync {
     fn prefetch_ranges(&self, _ranges: &[(&str, u64, usize)]) {}
 }
 
+#[derive(Clone, Debug)]
+struct RemoteOverlayLayer {
+    /// Normalized prefix with trailing `/` (e.g. `.retrom/patches/cn/`).
+    prefix: String,
+    /// Optional `<prefix>data/` prefix when the overlay mirrors SDK `data/` layout.
+    data_prefix: Option<String>,
+    /// YPF packs discovered inside `<prefix>` (and `<prefix>pac/`, `<prefix>data/`).
+    packs: PackSet,
+    /// Whether non-pack loose files exist under `<prefix>`.
+    has_loose: bool,
+}
+
 #[derive(Clone)]
 struct RemoteProject {
-    /// Normalized lowercase relative path -> original path & size.
+    /// All remote files (including `.retrom/` overlays) for overlay lookup & size queries.
     files: Vec<RemoteFileEntry>,
+    /// Base game files strictly excluding any `.retrom/` path segment.
+    base_files: Vec<RemoteFileEntry>,
     sizes: HashMap<String, u64>,
     fs: Arc<dyn RemoteProjectFs>,
     /// Data-root prefix inside the archive (`""` or `"data/"`).
     data_prefix: String,
+    /// Active resource overlay roots in priority order (later overrides earlier).
+    overlays: Vec<RemoteOverlayLayer>,
 }
 
 impl std::fmt::Debug for RemoteProject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteProject")
             .field("files", &self.files.len())
+            .field("base_files", &self.base_files.len())
             .field("data_prefix", &self.data_prefix)
+            .field("overlays", &self.overlays.len())
             .finish()
+    }
+}
+
+fn is_retrom_path(trimmed: &str) -> bool {
+    trimmed
+        .split('/')
+        .any(|seg| seg.eq_ignore_ascii_case(".retrom"))
+}
+
+fn normalize_overlay_root(raw: &str) -> Option<String> {
+    let norm = raw.replace('\\', "/");
+    let parts: Vec<&str> = norm
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|part| *part == "." || *part == ".." || part.contains(':'))
+    {
+        return None;
+    }
+    Some(format!("{}/", parts.join("/")))
+}
+
+fn strip_prefix_ascii_ci<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if path.len() < prefix.len() {
+        return None;
+    }
+    if path
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
+        Some(&path[prefix.len()..])
+    } else {
+        None
     }
 }
 
@@ -96,7 +150,7 @@ impl RemoteDirSource {
             let rel = if prefix.is_empty() {
                 trimmed
             } else {
-                let Some(rest) = trimmed.strip_prefix(prefix) else {
+                let Some(rest) = strip_prefix_ascii_ci(trimmed, prefix) else {
                     continue;
                 };
                 rest
@@ -615,15 +669,35 @@ impl Project {
         files: Vec<RemoteFileEntry>,
         fs: Arc<dyn RemoteProjectFs>,
     ) -> Result<Self, Failure> {
+        Self::from_remote_with_overlays(files, fs, &[])
+    }
+
+    /// Construct a remote `Project` with optional ordered `.retrom/` resource overlay roots.
+    ///
+    /// When `overlay_roots` is empty, all `.retrom/` entries are completely invisible.
+    /// When non-empty, overlays mount in order (later overrides earlier) with priority:
+    /// active overlay loose > active overlay `.ypf` packs > base sources.
+    pub fn from_remote_with_overlays(
+        files: Vec<RemoteFileEntry>,
+        fs: Arc<dyn RemoteProjectFs>,
+        overlay_roots: &[String],
+    ) -> Result<Self, Failure> {
         let overlay = yu_vfs::SharedMem::new(CODEC);
         let mut sizes = HashMap::with_capacity(files.len());
+        let mut base_files = Vec::with_capacity(files.len());
         let mut has_data_dir = false;
         for entry in &files {
             let norm = entry.path.replace('\\', "/");
             let trimmed = norm.trim_start_matches('/');
             sizes.insert(trimmed.to_string(), entry.size);
-            if trimmed.starts_with("data/") || trimmed.starts_with("DATA/") {
-                has_data_dir = true;
+            if !is_retrom_path(trimmed) {
+                if trimmed
+                    .get(..5)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("data/"))
+                {
+                    has_data_dir = true;
+                }
+                base_files.push(entry.clone());
             }
         }
         let data_prefix = if has_data_dir {
@@ -632,51 +706,68 @@ impl Project {
             String::new()
         };
 
-        let mut packs = PackSet::default();
-        let mut updates: Vec<(u32, PathBuf)> = Vec::new();
-        let mut candidates: Vec<(String, u64)> = Vec::new();
-        for entry in &files {
-            let norm = entry.path.replace('\\', "/");
-            let trimmed = norm.trim_start_matches('/');
-            let lower = trimmed.to_ascii_lowercase();
-            if !lower.ends_with(".ypf") {
-                continue;
+        let scan_remote_packs = |entries: &[RemoteFileEntry],
+                                 root_prefix: &str,
+                                 include_data_sub: bool|
+         -> PackSet {
+            let mut out = PackSet::default();
+            let mut updates: Vec<(u32, PathBuf)> = Vec::new();
+            let mut candidates: Vec<(String, u64)> = Vec::new();
+            for entry in entries {
+                let norm = entry.path.replace('\\', "/");
+                let trimmed = norm.trim_start_matches('/');
+                let rel = if root_prefix.is_empty() {
+                    trimmed
+                } else {
+                    let Some(rest) = strip_prefix_ascii_ci(trimmed, root_prefix) else {
+                        continue;
+                    };
+                    rest
+                };
+                let lower = rel.to_ascii_lowercase();
+                if !lower.ends_with(".ypf") {
+                    continue;
+                }
+                let in_scope = if !include_data_sub {
+                    !lower.contains('/')
+                        || (lower.starts_with("pac/") && !lower["pac/".len()..].contains('/'))
+                } else {
+                    !lower.contains('/')
+                        || (lower.starts_with("pac/") && !lower["pac/".len()..].contains('/'))
+                        || (lower.starts_with("data/") && !lower["data/".len()..].contains('/'))
+                        || (lower.starts_with("data/pac/")
+                            && !lower["data/pac/".len()..].contains('/'))
+                };
+                if in_scope {
+                    candidates.push((trimmed.to_string(), entry.size));
+                }
             }
-            let in_scope = if data_prefix.is_empty() {
-                !lower.contains('/')
-                    || (lower.starts_with("pac/") && !lower["pac/".len()..].contains('/'))
-            } else {
-                !lower.contains('/')
-                    || (lower.starts_with("pac/") && !lower["pac/".len()..].contains('/'))
-                    || (lower.starts_with("data/") && !lower["data/".len()..].contains('/'))
-                    || (lower.starts_with("data/pac/") && !lower["data/pac/".len()..].contains('/'))
-            };
-            if in_scope {
-                candidates.push((trimmed.to_string(), entry.size));
-            }
-        }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+            candidates.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (rel, size) in candidates {
-            let path = PathBuf::from(&rel);
-            let is_ypf = size >= 4
-                && fs
-                    .read_range(&rel, 0, 4)
-                    .map(|b| b.as_slice() == YPF_MAGIC)
-                    .unwrap_or(false);
-            if !is_ypf {
-                packs.skipped.push(path);
-            } else if let Some(n) = update_number(&path) {
-                updates.push((n, path));
-            } else {
-                packs.base.push(path);
+            for (rel, size) in candidates {
+                let path = PathBuf::from(&rel);
+                let is_ypf = size >= 4
+                    && fs
+                        .read_range(&rel, 0, 4)
+                        .map(|b| b.as_slice() == YPF_MAGIC)
+                        .unwrap_or(false);
+                if !is_ypf {
+                    out.skipped.push(path);
+                } else if let Some(n) = update_number(&path) {
+                    updates.push((n, path));
+                } else {
+                    out.base.push(path);
+                }
             }
-        }
-        packs.base.sort();
-        updates.sort_by_key(|(n, _)| *n);
-        packs.updates = updates.into_iter().map(|(_, path)| path).collect();
+            out.base.sort();
+            updates.sort_by_key(|(n, _)| *n);
+            out.updates = updates.into_iter().map(|(_, path)| path).collect();
+            out
+        };
 
-        let has_loose_marker = files.iter().any(|entry| {
+        let packs = scan_remote_packs(&base_files, "", !data_prefix.is_empty());
+
+        let has_loose_marker = base_files.iter().any(|entry| {
             let norm = entry.path.replace('\\', "/");
             let trimmed = norm.trim_start_matches('/').to_ascii_lowercase();
             let rest = if data_prefix.is_empty() {
@@ -691,6 +782,56 @@ impl Project {
                 .iter()
                 .any(|m| rest.starts_with(&format!("{m}/")))
         });
+
+        let mut overlays = Vec::new();
+        for raw_root in overlay_roots {
+            let Some(prefix) = normalize_overlay_root(raw_root) else {
+                continue;
+            };
+            let mut has_overlay_data_dir = false;
+            let mut has_loose = false;
+            for entry in &files {
+                let norm = entry.path.replace('\\', "/");
+                let trimmed = norm.trim_start_matches('/');
+                let Some(rel) = strip_prefix_ascii_ci(trimmed, &prefix) else {
+                    continue;
+                };
+                if rel.is_empty() {
+                    continue;
+                }
+                let lower = rel.to_ascii_lowercase();
+                if lower.starts_with("data/") {
+                    let sub = &lower["data/".len()..];
+                    if CONTENT_MARKERS
+                        .iter()
+                        .any(|m| sub.starts_with(&format!("{m}/")))
+                    {
+                        has_overlay_data_dir = true;
+                    }
+                }
+                let is_root_ypf = lower.ends_with(".ypf")
+                    && (!lower.contains('/')
+                        || (lower.starts_with("pac/") && !lower["pac/".len()..].contains('/'))
+                        || (lower.starts_with("data/") && !lower["data/".len()..].contains('/'))
+                        || (lower.starts_with("data/pac/")
+                            && !lower["data/pac/".len()..].contains('/')));
+                if !is_root_ypf {
+                    has_loose = true;
+                }
+            }
+            let overlay_packs = scan_remote_packs(&files, &prefix, has_overlay_data_dir || !data_prefix.is_empty());
+            if !overlay_packs.is_empty() || has_loose {
+                let overlay_data_prefix =
+                    has_overlay_data_dir.then(|| format!("{prefix}data/"));
+                overlays.push(RemoteOverlayLayer {
+                    prefix,
+                    data_prefix: overlay_data_prefix,
+                    packs: overlay_packs,
+                    has_loose,
+                });
+            }
+        }
+
         let root = PathBuf::from("/game");
         let data_root = if data_prefix.is_empty() {
             root.clone()
@@ -698,7 +839,10 @@ impl Project {
             root.join("data")
         };
         let loose = has_loose_marker.then(|| data_root.clone());
-        if packs.is_empty() && loose.is_none() {
+        if packs.is_empty()
+            && loose.is_none()
+            && overlays.iter().all(|o| o.packs.is_empty() && !o.has_loose)
+        {
             return Err(Failure::new(
                 EXIT_MISSING,
                 "remote game has no YPF packs and no loose YU-RIS data directories",
@@ -716,9 +860,11 @@ impl Project {
             overlay,
             remote: Some(RemoteProject {
                 files,
+                base_files,
                 sizes,
                 fs,
                 data_prefix,
+                overlays,
             }),
         })
     }
@@ -727,7 +873,20 @@ impl Project {
     pub fn read_root_file_ci(&self, name: &str) -> Option<Vec<u8>> {
         let target = name.to_ascii_lowercase();
         if let Some(remote) = &self.remote {
-            for entry in &remote.files {
+            // Check active overlays in reverse order (highest priority first).
+            for layer in remote.overlays.iter().rev() {
+                for entry in &remote.files {
+                    let norm = entry.path.replace('\\', "/");
+                    let trimmed = norm.trim_start_matches('/');
+                    if let Some(rel) = strip_prefix_ascii_ci(trimmed, &layer.prefix) {
+                        if !rel.contains('/') && rel.to_ascii_lowercase() == target {
+                            let len = usize::try_from(entry.size).ok()?;
+                            return remote.fs.read_range(trimmed, 0, len).ok();
+                        }
+                    }
+                }
+            }
+            for entry in &remote.base_files {
                 let norm = entry.path.replace('\\', "/");
                 let trimmed = norm.trim_start_matches('/');
                 if !trimmed.contains('/') && trimmed.to_ascii_lowercase() == target {
@@ -736,13 +895,10 @@ impl Project {
                 }
             }
             if !remote.data_prefix.is_empty() {
-                for entry in &remote.files {
+                for entry in &remote.base_files {
                     let norm = entry.path.replace('\\', "/");
                     let trimmed = norm.trim_start_matches('/');
-                    if let Some(rest) = trimmed
-                        .strip_prefix("data/")
-                        .or_else(|| trimmed.strip_prefix("DATA/"))
-                    {
+                    if let Some(rest) = strip_prefix_ascii_ci(trimmed, "data/") {
                         if !rest.contains('/') && rest.to_ascii_lowercase() == target {
                             let len = usize::try_from(entry.size).ok()?;
                             return remote.fs.read_range(trimmed, 0, len).ok();
@@ -781,7 +937,17 @@ impl Project {
     pub fn has_root_file_ci(&self, name: &str) -> bool {
         let target = name.to_ascii_lowercase();
         if let Some(remote) = &self.remote {
-            return remote.files.iter().any(|entry| {
+            for layer in remote.overlays.iter().rev() {
+                if remote.files.iter().any(|entry| {
+                    let norm = entry.path.replace('\\', "/");
+                    let trimmed = norm.trim_start_matches('/');
+                    strip_prefix_ascii_ci(trimmed, &layer.prefix)
+                        .is_some_and(|rel| !rel.contains('/') && rel.to_ascii_lowercase() == target)
+                }) {
+                    return true;
+                }
+            }
+            return remote.base_files.iter().any(|entry| {
                 let norm = entry.path.replace('\\', "/");
                 let trimmed = norm.trim_start_matches('/');
                 !trimmed.contains('/') && trimmed.to_ascii_lowercase() == target
@@ -809,7 +975,7 @@ impl Project {
     pub fn list_root_exes(&self, max_bytes: u64) -> Vec<(u64, PathBuf)> {
         let mut exes: Vec<(u64, PathBuf)> = Vec::new();
         if let Some(remote) = &self.remote {
-            for entry in &remote.files {
+            for entry in &remote.base_files {
                 let norm = entry.path.replace('\\', "/");
                 let trimmed = norm.trim_start_matches('/');
                 let in_root = !trimmed.contains('/')
@@ -956,42 +1122,78 @@ impl Project {
                 self.push_packs(mount)?;
             }
         }
+        // Active `.retrom/` resource overlays layer above base sources (later wins):
+        // within each overlay, `.ypf` packs mount first and loose files mount above packs.
+        self.push_remote_overlays(mount)?;
         // 合成资产叠层始终置顶(`LOAD[ID]` 缩略图)。
         mount.push(Box::new(self.overlay.clone()));
         Ok(())
     }
 
+    fn push_remote_pack_set(&self, remote: &RemoteProject, packs: &PackSet, mount: &mut Mount) -> Result<(), Failure> {
+        for path in packs.base.iter().chain(packs.updates.iter()) {
+            let rel = path.to_string_lossy().replace('\\', "/");
+            let size = *remote
+                .sizes
+                .get(rel.as_str())
+                .ok_or_else(|| Failure::runtime(format!("missing remote pack size for {rel}")))?;
+            let reader = remote
+                .fs
+                .open_reader(&rel, size)
+                .map_err(|e| Failure::runtime(format!("打开 {rel} 失败: {e}")))?;
+            let mut source = YpfSource::open_reader_with_policy(
+                path,
+                reader,
+                size,
+                CODEC,
+                self.checksum_policy,
+            )
+            .map_err(|d| Failure::runtime(format!("打开 {rel} 失败: {d}")))?;
+            let fs = Arc::clone(&remote.fs);
+            let pack_rel = rel.clone();
+            source.set_prefetch_ranges(Box::new(move |ranges| {
+                let mapped: Vec<(&str, u64, usize)> = ranges
+                    .iter()
+                    .map(|&(off, len)| (pack_rel.as_str(), off, len))
+                    .collect();
+                fs.prefetch_ranges(&mapped);
+            }));
+            mount.push(Box::new(source));
+        }
+        Ok(())
+    }
+
+    fn push_remote_overlays(&self, mount: &mut Mount) -> Result<(), Failure> {
+        let Some(remote) = &self.remote else {
+            return Ok(());
+        };
+        for layer in &remote.overlays {
+            self.push_remote_pack_set(remote, &layer.packs, mount)?;
+            if layer.has_loose {
+                mount.push(Box::new(RemoteDirSource::new(
+                    format!("remote-overlay:{}", layer.prefix),
+                    &layer.prefix,
+                    &remote.files,
+                    Arc::clone(&remote.fs),
+                    CODEC,
+                )));
+                if let Some(data_prefix) = &layer.data_prefix {
+                    mount.push(Box::new(RemoteDirSource::new(
+                        format!("remote-overlay-data:{data_prefix}"),
+                        data_prefix,
+                        &remote.files,
+                        Arc::clone(&remote.fs),
+                        CODEC,
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn push_packs(&self, mount: &mut Mount) -> Result<(), Failure> {
         if let Some(remote) = &self.remote {
-            for path in self.packs.base.iter().chain(self.packs.updates.iter()) {
-                let rel = path.to_string_lossy().replace('\\', "/");
-                let size = *remote.sizes.get(rel.as_str()).ok_or_else(|| {
-                    Failure::runtime(format!("missing remote pack size for {rel}"))
-                })?;
-                let reader = remote
-                    .fs
-                    .open_reader(&rel, size)
-                    .map_err(|e| Failure::runtime(format!("打开 {rel} 失败: {e}")))?;
-                let mut source = YpfSource::open_reader_with_policy(
-                    path,
-                    reader,
-                    size,
-                    CODEC,
-                    self.checksum_policy,
-                )
-                .map_err(|d| Failure::runtime(format!("打开 {rel} 失败: {d}")))?;
-                let fs = Arc::clone(&remote.fs);
-                let pack_rel = rel.clone();
-                source.set_prefetch_ranges(Box::new(move |ranges| {
-                    let mapped: Vec<(&str, u64, usize)> = ranges
-                        .iter()
-                        .map(|&(off, len)| (pack_rel.as_str(), off, len))
-                        .collect();
-                    fs.prefetch_ranges(&mapped);
-                }));
-                mount.push(Box::new(source));
-            }
-            return Ok(());
+            return self.push_remote_pack_set(remote, &self.packs, mount);
         }
         for path in &self.packs.base {
             mount.push(Box::new(open_ypf(path, self.checksum_policy)?));
@@ -1008,7 +1210,7 @@ impl Project {
                 mount.push(Box::new(RemoteDirSource::new(
                     "remote-loose".to_string(),
                     &remote.data_prefix,
-                    &remote.files,
+                    &remote.base_files,
                     Arc::clone(&remote.fs),
                     CODEC,
                 )));
@@ -1043,7 +1245,7 @@ impl Project {
             return Ok(Box::new(RemoteDirSource::new(
                 "remote-aux".to_string(),
                 "",
-                &remote.files,
+                &remote.base_files,
                 Arc::clone(&remote.fs),
                 CODEC,
             )));
@@ -1537,5 +1739,144 @@ mod tests {
         assert_eq!(lookup(source.as_ref(), b"x.txt"), b"zzz");
         assert_eq!(lookup(source.as_ref(), b"y.txt"), b"u1");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    struct MemRemoteFs(BTreeMap<String, Vec<u8>>);
+
+    impl RemoteProjectFs for MemRemoteFs {
+        fn open_reader(&self, rel_path: &str, _: u64) -> Result<Box<dyn ReadSeek>, String> {
+            let bytes = self
+                .0
+                .get(rel_path)
+                .ok_or_else(|| format!("missing {rel_path}"))?;
+            Ok(Box::new(std::io::Cursor::new(bytes.clone())))
+        }
+
+        fn read_range(&self, rel_path: &str, offset: u64, len: usize) -> Result<Vec<u8>, String> {
+            let bytes = self
+                .0
+                .get(rel_path)
+                .ok_or_else(|| format!("missing {rel_path}"))?;
+            let start = offset as usize;
+            let end = start.saturating_add(len);
+            bytes
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| format!("range {start}..{end} out of bounds for {rel_path}"))
+        }
+    }
+
+    fn build_pack_bytes(tag: &str, entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let root = temp_root(tag);
+        let path = root.join("pack.ypf");
+        write_pack(&path, entries);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+        bytes
+    }
+
+    #[test]
+    fn remote_overlays_hide_retrom_when_empty_and_layer_with_priority_when_active() {
+        let base_pack = build_pack_bytes(
+            "ov-base",
+            &[
+                (b"ysbin/yst00000.ybn", b"base-pack-script"),
+                (b"cg/bg01.png", b"base-pack-cg"),
+                (b"cg/only_base.png", b"only-base"),
+            ],
+        );
+        let ov1_pack = build_pack_bytes(
+            "ov-1",
+            &[
+                (b"ysbin/yst00000.ybn", b"ov1-pack-script"),
+                (b"cg/bg01.png", b"ov1-pack-cg"),
+            ],
+        );
+        let mut files_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        files_map.insert("pac/bn.ypf".into(), base_pack);
+        files_map.insert("ysbin/loose_only.ybn".into(), b"base-loose".to_vec());
+        files_map.insert("game.exe".into(), b"MZbase".to_vec());
+        files_map.insert("codecs.json".into(), br#"{"script":"cp932"}"#.to_vec());
+        // Overlay 1: pack + loose file + root codecs.json
+        files_map.insert(".retrom/patches/cn1/update2.ypf".into(), ov1_pack);
+        files_map.insert(
+            ".retrom/patches/cn1/ysbin/yst00000.ybn".into(),
+            b"ov1-loose-script".to_vec(),
+        );
+        files_map.insert(
+            ".retrom/patches/cn1/codecs.json".into(),
+            br#"{"script":"gbk"}"#.to_vec(),
+        );
+        files_map.insert(".retrom/patches/cn1/patch.exe".into(), b"MZpatch".to_vec());
+        // Overlay 2: higher-priority loose override
+        files_map.insert(
+            ".retrom/patches/cn2/cg/bg01.png".into(),
+            b"ov2-loose-cg".to_vec(),
+        );
+        files_map.insert(
+            ".retrom/patches/cn2/sjis_ext.bin".into(),
+            b"tunnel-bytes".to_vec(),
+        );
+
+        let entries: Vec<RemoteFileEntry> = files_map
+            .iter()
+            .map(|(path, bytes)| RemoteFileEntry {
+                path: path.clone(),
+                size: bytes.len() as u64,
+            })
+            .collect();
+        let fs = Arc::new(MemRemoteFs(files_map));
+
+        // 1. Empty overlay_roots: strict zero-.retrom/ visibility.
+        let base_only = Project::from_remote_with_overlays(entries.clone(), fs.clone(), &[]).unwrap();
+        let base_src = base_only.open_source().unwrap();
+        assert_eq!(lookup(base_src.as_ref(), b"ysbin/yst00000.ybn"), b"base-pack-script");
+        assert_eq!(lookup(base_src.as_ref(), b"cg/bg01.png"), b"base-pack-cg");
+        assert_eq!(lookup(base_src.as_ref(), b"ysbin/loose_only.ybn"), b"base-loose");
+        assert!(!base_only.has_root_file_ci("sjis_ext.bin"));
+        assert_eq!(
+            base_only.read_root_file_ci("codecs.json").as_deref(),
+            Some(br#"{"script":"cp932"}"#.as_slice())
+        );
+        assert_eq!(base_only.list_root_exes(1024).len(), 1);
+        assert!(!base_src.exists(&LookupKey::new(b".retrom/patches/cn1/update2.ypf", CODEC).unwrap()));
+        let aux = base_only.open_aux().unwrap();
+        assert!(!aux.exists(&LookupKey::new(b".retrom/patches/cn1/codecs.json", CODEC).unwrap()));
+
+        // 2. Single overlay active: overlay loose > overlay pack > base.
+        let with_ov1 = Project::from_remote_with_overlays(
+            entries.clone(),
+            fs.clone(),
+            &[".retrom/patches/cn1".to_string()],
+        )
+        .unwrap();
+        let ov1_src = with_ov1.open_source().unwrap();
+        assert_eq!(lookup(ov1_src.as_ref(), b"ysbin/yst00000.ybn"), b"ov1-loose-script");
+        assert_eq!(lookup(ov1_src.as_ref(), b"cg/bg01.png"), b"ov1-pack-cg");
+        assert_eq!(lookup(ov1_src.as_ref(), b"cg/only_base.png"), b"only-base");
+        assert_eq!(
+            with_ov1.read_root_file_ci("codecs.json").as_deref(),
+            Some(br#"{"script":"gbk"}"#.as_slice())
+        );
+        assert!(!with_ov1.has_root_file_ci("sjis_ext.bin"));
+
+        // 3. Multi-overlay active: cn2 overrides cn1, while cn1 still overrides base.
+        let with_both = Project::from_remote_with_overlays(
+            entries,
+            fs,
+            &[
+                ".retrom/patches/cn1".to_string(),
+                ".retrom/patches/cn2".to_string(),
+            ],
+        )
+        .unwrap();
+        let both_src = with_both.open_source().unwrap();
+        assert_eq!(lookup(both_src.as_ref(), b"ysbin/yst00000.ybn"), b"ov1-loose-script");
+        assert_eq!(lookup(both_src.as_ref(), b"cg/bg01.png"), b"ov2-loose-cg");
+        assert!(with_both.has_root_file_ci("sjis_ext.bin"));
+        assert_eq!(
+            with_both.read_root_file_ci("sjis_ext.bin").as_deref(),
+            Some(b"tunnel-bytes".as_slice())
+        );
     }
 }
