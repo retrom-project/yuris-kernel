@@ -469,6 +469,18 @@ fn detect_route(project: &Project) -> Result<PatchProfile, Failure> {
         });
     }
 
+    if let Some(evidence) = detect_gbk_by_script_text(project) {
+        return Ok(PatchProfile {
+            kind: PatchKind::Gbk,
+            execution: Codec::Gbk,
+            text_default: Codec::Gbk,
+            name: Codec::Cp932,
+            source: PatchSource::Heuristic,
+            evidence: vec![evidence],
+            ..PatchProfile::default()
+        });
+    }
+
     Ok(PatchProfile::default())
 }
 
@@ -604,6 +616,215 @@ fn detect_utf8_by_script_literals(project: &Project) -> Option<String> {
     Some(format!(
         "heuristic: script literals are valid UTF-8 ({literals} literals,          {multibyte_chars} non-ASCII bytes) -> utf8"
     ))
+}
+
+#[derive(Clone, Copy, Default)]
+struct GbkTextEvidence {
+    gbk_valid: u32,
+    gbk_invalid: u32,
+    cp932_invalid: u32,
+    non_ascii_bytes: u64,
+    gbk_cjk_chars: u64,
+    gbk_kana_chars: u64,
+    cp932_kana_chars: u64,
+    cp932_halfwidth_kana: u64,
+}
+
+impl GbkTextEvidence {
+    fn feed(&mut self, raw: &[u8]) {
+        let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+        if trimmed.len() < 6 {
+            return;
+        }
+        // Reject binary RPN expression payloads (embedded NUL / control bytes).
+        if trimmed
+            .iter()
+            .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        {
+            return;
+        }
+        let non_ascii = trimmed.iter().filter(|&&b| b >= 0x80).count() as u64;
+        if non_ascii < 4 {
+            return;
+        }
+        self.non_ascii_bytes += non_ascii;
+
+        let mut gbk_ok = true;
+        let mut gbk_cjk = 0u64;
+        let mut gbk_kana = 0u64;
+        let mut i = 0usize;
+        while i < trimmed.len() {
+            if let Some((ch, width)) = Codec::Gbk.next_char(trimmed, i) {
+                match ch {
+                    '\u{4E00}'..='\u{9FFF}' | '\u{3001}'..='\u{3015}' | '\u{FF01}'..='\u{FF1F}' => {
+                        gbk_cjk += 1;
+                    }
+                    '\u{3040}'..='\u{30FF}' => gbk_kana += 1,
+                    _ => {}
+                }
+                i += width;
+            } else {
+                gbk_ok = false;
+                break;
+            }
+        }
+        if gbk_ok {
+            self.gbk_valid += 1;
+            self.gbk_cjk_chars += gbk_cjk;
+            self.gbk_kana_chars += gbk_kana;
+        } else {
+            self.gbk_invalid += 1;
+        }
+
+        let mut cp932_ok = true;
+        let mut i = 0usize;
+        while i < trimmed.len() {
+            if let Some((ch, width)) = Codec::Cp932.next_char(trimmed, i) {
+                match ch {
+                    '\u{3040}'..='\u{30FF}' => self.cp932_kana_chars += 1,
+                    '\u{FF61}'..='\u{FF9F}' => self.cp932_halfwidth_kana += 1,
+                    _ => {}
+                }
+                i += width;
+            } else {
+                cp932_ok = false;
+                i += 1;
+            }
+        }
+        if !cp932_ok {
+            self.cp932_invalid += 1;
+        }
+    }
+
+    fn is_strong_gbk(&self) -> bool {
+        const MIN_VALID_RUNS: u32 = 16;
+        const MIN_NON_ASCII: u64 = 256;
+        if self.gbk_valid < MIN_VALID_RUNS || self.non_ascii_bytes < MIN_NON_ASCII {
+            return false;
+        }
+        // Almost every sampled non-ASCII text run must decode cleanly as GBK.
+        if self.gbk_invalid > 0 && self.gbk_valid < self.gbk_invalid.saturating_mul(20) {
+            return false;
+        }
+        // Substantial fraction must fail strict CP932 decoding, and CP932 decoding must
+        // exhibit half-width katakana mojibake rather than genuine Japanese kana.
+        self.cp932_invalid.saturating_mul(4) >= self.gbk_valid
+            && self.cp932_halfwidth_kana > self.cp932_kana_chars.saturating_mul(2)
+            && self.gbk_cjk_chars > self.gbk_kana_chars.saturating_mul(4)
+    }
+}
+
+/// Detect GBK-encoded non-v555 scripts (including EVB/pack Chinese overlays) from
+/// raw dialogue (`slot == 0`) text runs in `ysbin/yst*.ybn`.
+///
+/// Samples larger scripts first (story scripts hold dense dialogue, whereas tiny
+/// system scripts often retain untranslated CP932 error messages) and requires
+/// strict GBK validity combined with CP932 decode failure + half-width katakana
+/// signature so Japanese CP932 scripts never false-positive.
+fn detect_gbk_by_script_text(project: &Project) -> Option<String> {
+    const MAX_SCRIPTS: usize = 24;
+    const MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
+    const MAX_RUNS: u32 = 256;
+    const PER_SCRIPT_RUNS: u32 = 32;
+
+    let key = project.resolve_script_key(None).ok()?;
+    let source = project.open_source().ok()?;
+    let ysc_table = LookupKey::new(b"ysbin/ysc.ybn", CODEC)
+        .ok()
+        .and_then(|path| source.open(&path).ok())
+        .and_then(|bytes| yu_format::yscm::CommandTable::parse(&bytes, b"ysbin/ysc.ybn").ok());
+    let word_opcode = ysc_table
+        .as_ref()
+        .and_then(|table| {
+            table
+                .commands
+                .iter()
+                .position(|cmd| cmd.name.eq_ignore_ascii_case("WORD"))
+        })
+        .and_then(|idx| u8::try_from(idx).ok());
+    let dir = LookupKey::new(b"ysbin", CODEC).ok()?;
+    let mut names: Vec<(u64, Vec<u8>)> = source
+        .list(&dir)
+        .ok()?
+        .into_iter()
+        .filter(|entry| matches!(entry.kind, yu_vfs::EntryKind::File))
+        .filter_map(|entry| {
+            let size = entry.size?;
+            if size < 1024 || size > MAX_SCRIPT_BYTES || script_id_of_name(&entry.name).is_none() {
+                return None;
+            }
+            Some((size, entry.name))
+        })
+        .collect();
+    // Largest story scripts first (deterministic tie-break by name).
+    names.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    names.truncate(MAX_SCRIPTS);
+
+    let mut ev = GbkTextEvidence::default();
+    let mut total_bytes = 0u64;
+    'scripts: for (size, name) in names {
+        if total_bytes.saturating_add(size) > MAX_TOTAL_BYTES {
+            continue;
+        }
+        let mut raw_path = b"ysbin/".to_vec();
+        raw_path.extend_from_slice(&name);
+        let Ok(path) = LookupKey::new(&raw_path, CODEC) else {
+            continue;
+        };
+        let Ok(data) = source.open(&path) else {
+            continue;
+        };
+        let Some(script_id) = script_id_of_name(&name) else {
+            continue;
+        };
+        let parsed = match ysc_table.as_ref() {
+            Some(table) => yu_rt::tables::ScriptFile::parse_with_table(
+                script_id, &data, key.bytes, table,
+            ),
+            None => yu_rt::tables::ScriptFile::parse(script_id, &data, key.bytes),
+        };
+        let Ok(script) = parsed else {
+            continue;
+        };
+        total_bytes += size;
+        let mut script_runs = 0u32;
+        'windows: for pc in 0..script.group_count() {
+            if let Some(word_op) = word_opcode {
+                if script.group(pc).map(|g| g.opcode) != Some(word_op) {
+                    continue;
+                }
+            }
+            for rec in script.group_windows(pc) {
+                if rec.slot != 0 || rec.length < 6 {
+                    continue;
+                }
+                let Some(payload) = script.window_payload(rec) else {
+                    continue;
+                };
+                let before = ev.gbk_valid + ev.gbk_invalid;
+                ev.feed(payload);
+                if ev.gbk_valid + ev.gbk_invalid > before {
+                    script_runs += 1;
+                    if ev.gbk_valid + ev.gbk_invalid >= MAX_RUNS {
+                        break 'scripts;
+                    }
+                    if script_runs >= PER_SCRIPT_RUNS {
+                        break 'windows;
+                    }
+                }
+            }
+        }
+    }
+
+    if ev.is_strong_gbk() {
+        Some(format!(
+            "heuristic: script dialogue is GBK (gbk_valid={}, gbk_invalid={}, cp932_invalid={}, halfwidth_kana={}) -> gbk",
+            ev.gbk_valid, ev.gbk_invalid, ev.cp932_invalid, ev.cp932_halfwidth_kana
+        ))
+    } else {
+        None
+    }
 }
 
 /// 非游戏本体的辅助 exe(安装器/设置器/本仓库宿主):不参与编码/存档探测。
@@ -1630,5 +1851,72 @@ mod static_codec_scan_tests {
         assert_eq!(static_codec_in_bytes(&lead_table(Codec::Gbk)), Some(Codec::Gbk));
         assert_eq!(static_codec_in_bytes(&lead_table(Codec::Big5)), Some(Codec::Big5));
         assert_eq!(static_codec_in_bytes(&lead_table_big5_v500()), Some(Codec::Big5));
+    }
+
+    #[test]
+    fn gbk_text_evidence_detects_gbk_dialogue_and_rejects_cp932() {
+        let mut gbk_ev = GbkTextEvidence::default();
+        let gbk_lines = [
+            "干燥的风呜咽着，发出雾角般虚无的音色。但这里并没有大海。",
+            "被霓虹灯侵蚀的夜空中泛着黄绿色和紫红色的浑浊暗色。",
+            "渗入其中的黑褐色污浊并非自然生成之物，而是人类的恶行留下的痕迹。",
+            "凌晨一点的娱乐街熙熙攘攘。深夜的街角被光与暗一分为二。",
+        ];
+        for _ in 0..5 {
+            for line in gbk_lines {
+                let bytes = Codec::Gbk.encode(line, b"test").unwrap();
+                gbk_ev.feed(&bytes);
+            }
+        }
+        assert!(gbk_ev.is_strong_gbk(), "expected GBK dialogue to be detected");
+
+        let mut jp_ev = GbkTextEvidence::default();
+        let jp_lines = [
+            "あっはは、みんなご機嫌じゃん。今日もよろしくね！",
+            "起動時に定期的にアップデートチェックを行うようにしますか？",
+            "この設定は後からコンフィグ画面で変更することができます。",
+            "システムメニューからいつでもセーブとロードが可能です。",
+        ];
+        for _ in 0..5 {
+            for line in jp_lines {
+                let bytes = Codec::Cp932.encode(line, b"test").unwrap();
+                jp_ev.feed(&bytes);
+            }
+        }
+        assert!(!jp_ev.is_strong_gbk(), "CP932 Japanese dialogue must never trigger GBK");
+    }
+
+    #[test]
+    fn gbk_text_evidence_ignores_binary_rpn_payloads() {
+        let mut gbk_ev = GbkTextEvidence::default();
+        // Mix real GBK dialogue with binary RPN expression payloads that contain
+        // 0xff / embedded NUL bytes (which fail GBK decoding if not filtered out).
+        let rpn_samples: [&[u8]; 3] = [
+            b"H\x03\x00@y\x10L\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00M\x12\x00\"es.BT.ID.OF\"",
+            b"M\x13\x00\"es.FONT.COLOR.SET\"I\x04\x00\xff\xff\xff\x00B\x01\x00",
+            b"V\x03\x00$\x7f\x00W\x02\x00\xef\x00)\x01\x00\x00+\x00\x00",
+        ];
+        for _ in 0..40 {
+            for rpn in rpn_samples {
+                gbk_ev.feed(rpn);
+            }
+        }
+        assert_eq!(gbk_ev.gbk_valid, 0);
+        assert_eq!(gbk_ev.gbk_invalid, 0, "RPN payloads must be skipped before GBK decoding");
+
+        let gbk_lines = [
+            "连月亮都看不见的漆黑夜晚。角鹿彰护藏身于阴影之中。",
+            "就像被牵引到极限的弓弦，被挤压的肌肉无声地颤抖着。",
+            "他保持着警戒的姿势纹丝不动，像苦行僧一样等待时机。",
+            "那段激情岁月里，他信仰正义，心中抱有着骄傲与信念。",
+        ];
+        for _ in 0..5 {
+            for line in gbk_lines {
+                let bytes = Codec::Gbk.encode(line, b"test").unwrap();
+                gbk_ev.feed(&bytes);
+            }
+        }
+        assert!(gbk_ev.is_strong_gbk(), "GBK dialogue mixed with RPN must still detect GBK");
+        assert_eq!(gbk_ev.gbk_invalid, 0);
     }
 }

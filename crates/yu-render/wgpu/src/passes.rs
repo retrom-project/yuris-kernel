@@ -403,10 +403,9 @@ impl Planner<'_> {
                 };
                 match resolved {
                     Ok(value) => value,
-                    Err(reason) => {
-                        self.skip(op, reason);
-                        return Ok(());
-                    }
+                    // Missing/corrupt rule-mask asset degrades cleanly to direct layer draw
+                    // (same fallback as `transition.to == None`) instead of hiding the layer.
+                    Err(_) => return self.plan_layer(op, layer, out),
                 }
             }
             None => {

@@ -85,3 +85,26 @@ test("SaveStore updates cached base64 on write/remove and matches JSON size", ()
   const third = store.export();
   assert.deepEqual(third.snapshot.files.map(f => f.path), ["save00001.sd"]);
 });
+
+test("SaveStore immediate flush on exit captures post-save system state (e.g. SUSPEND gsd.sd)", () => {
+  const store = new SaveStore("digest-suspend");
+  const t0 = 1_000_000;
+  // 1. Game writes suspend slot save10001.sd; host exports and acknowledges immediately.
+  store.write("save10001.sd", new Uint8Array(256).fill(1));
+  assert.equal(store.status(t0, false).changed, true);
+  const first = store.export();
+  store.acknowledge(first.revision);
+  assert.equal(store.status(t0 + 100, false).changed, false);
+
+  // 2. Game updates gsd.sd with suspend-resume flag and exits 500ms later (well below 30s delay).
+  store.write("gsd.sd", new Uint8Array(256).fill(2));
+  assert.equal(store.status(t0 + 600, false).changed, false);
+  const onExitStatus = store.status(t0 + 600, true);
+  assert.equal(onExitStatus.progress, true);
+  assert.equal(onExitStatus.changed, true);
+
+  const finalExport = store.export();
+  assert.equal(finalExport.screenshot, "UNCHANGED");
+  const restored = new SaveStore("digest-suspend", finalExport.snapshot);
+  assert.deepEqual([...restored.files.get("gsd.sd")], [...new Uint8Array(256).fill(2)]);
+});

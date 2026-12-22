@@ -59,6 +59,9 @@ struct MergeParams {
     dx: i32,
     dy: i32,
     origin: vec2<i32>,
+    // 补齐到 32 字节(16 字节对齐):WebGL2 无 `BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED`,
+    // 24 字节 uniform 结构体会被 wgpu 校验拒绝,导致全部 `CGACT[MERGE]` 被跳过。
+    _pad: vec2<u32>,
 };
 @group(0) @binding(2) var<uniform> u_merge: MergeParams;
 

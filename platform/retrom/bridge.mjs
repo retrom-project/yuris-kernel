@@ -159,7 +159,7 @@ export async function create(options) {
         } else if (message.type === "exit") {
           onExit?.();
         } else if (message.type === "dialog") {
-          void showDialog(message.dialog, command).catch(failure);
+          void showDialog(message.dialog, command, canvas).catch(failure);
         }
       };
     });
@@ -175,6 +175,12 @@ export async function create(options) {
       input => notify("input", {input}),
       () => audio.resume().catch(failure),
     );
+    const overlayRoots = Array.isArray(options.overlayRoots)
+      ? options.overlayRoots.filter(root => typeof root === "string" && root.trim().length > 0)
+      : [];
+    const overlayFontPath = typeof options.overlayFontPath === "string" && options.overlayFontPath.trim().length > 0
+      ? options.overlayFontPath.trim()
+      : null;
     const offscreen = canvas.transferControlToOffscreen();
     worker.postMessage({
       type: "start",
@@ -185,6 +191,8 @@ export async function create(options) {
       identity: options.identity,
       restore: options.restore,
       patchKind: options.textEncoding || "auto",
+      overlayRoots,
+      overlayFontPath,
       font,
       sampleRate: audio.sampleRate,
       audioPort: audio.port,

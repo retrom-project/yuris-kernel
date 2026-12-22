@@ -626,6 +626,7 @@ impl ScriptFile {
         window_offsets.dedup();
         let mut pool = segs.args_data;
         pool.extend_from_slice(&segs.line_numbers);
+        pool.extend_from_slice(&segs.trailing);
         Ok(Self {
             script_id,
             version: segs.version,

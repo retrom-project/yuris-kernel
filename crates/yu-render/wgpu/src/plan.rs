@@ -1078,21 +1078,29 @@ fn apply_image(
         None => None,
     };
     let source3 = match &image.source3 {
-        Some(id) => Some(resolve_source(
-            ctx,
-            frame,
-            layers,
-            textures,
-            gpu,
-            targets,
-            surfaces,
-            contents,
-            bases,
-            id,
-            None,
-            image.seq,
-            "gfx.copy.source.gone",
-        )?),
+        Some(id) => {
+            let resolved = resolve_source(
+                ctx,
+                frame,
+                layers,
+                textures,
+                gpu,
+                targets,
+                surfaces,
+                contents,
+                bases,
+                id,
+                None,
+                image.seq,
+                "gfx.copy.source.gone",
+            );
+            if matches!(&image.action, ImageAction::Other("transition2")) {
+                // Missing/corrupt transition2 rule mask degrades cleanly to cross-fade.
+                resolved.ok()
+            } else {
+                Some(resolved?)
+            }
+        }
         None => None,
     };
     let resolve_us = resolve_started.elapsed().as_micros() as u64;
@@ -1763,21 +1771,17 @@ fn apply_image_pixels(
             "transition from",
         )?;
         let to_m = materialize(ctx, pipelines, surfaces, writes, to, "transition to")?;
-        let mask = if is_t2 {
-            let Some(mask) = source3.as_ref() else {
-                return Err("gfx.imageop.source.missing".to_string());
-            };
-            materialize(
-                ctx,
-                pipelines,
-                surfaces,
-                writes,
-                mask,
-                "transition mask",
-            )?
+        let (mask, effective_t2) = if is_t2 {
+            match source3.as_ref().and_then(|mask| {
+                materialize(ctx, pipelines, surfaces, writes, mask, "transition mask").ok()
+            }) {
+                Some(m) => (m, true),
+                // Missing/corrupt mask degrades cleanly to mode 0 linear cross-fade.
+                None => (to_m.clone(), false),
+            }
         } else {
             // mode 0 不读 binding 3;绑 `to` 作合法占位。
-            to_m.clone()
+            (to_m.clone(), false)
         };
         let dx = image.x.map_or(0, |v| v.round() as i32);
         let dy = image.y.map_or(0, |v| v.round() as i32);
@@ -1809,7 +1813,7 @@ fn apply_image_pixels(
                 &from.tex.view,
                 &to_m.tex.view,
                 &mask.tex.view,
-                u32::from(is_t2),
+                u32::from(effective_t2),
                 dx,
                 dy,
                 set,
