@@ -336,3 +336,213 @@ fn transition_alpha_matches_official_grid() {
         failures.join("\n")
     );
 }
+
+#[test]
+fn missing_transition_mask_degrades_to_direct_layer_draw() {
+    let table = table();
+    let mut config = GfxConfig::new(Viewport::new(24, 24));
+    config.clear = Clear::explicit([0, 0, 0, 255]);
+    config.image_probe_order = vec![ImageFormat::Png];
+    let mut gfx = GfxState::new(table.clone(), config);
+
+    let events = vec![
+        VmEvent::FrameStart { frame: 1 },
+        // Mask layer pointing to a missing PNG asset.
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", Value::Str(b"MISSING_MASK".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(b"does_not_exist.png".to_vec())),
+                arg(&table, "CG", "SX", Value::Int(8)),
+                arg(&table, "CG", "SY", Value::Int(8)),
+            ],
+        ),
+        // Target layer painted solid green, paired with the missing mask.
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", Value::Str(b"T".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(Vec::new())),
+                arg(&table, "CG", "X", Value::Int(8)),
+                arg(&table, "CG", "Y", Value::Int(8)),
+                arg(&table, "CG", "SX", Value::Int(8)),
+                arg(&table, "CG", "SY", Value::Int(8)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", Value::Str(b"T".to_vec())),
+                arg(&table, "CGACT", "RECTPAINT", Value::Int(1)),
+                arg(&table, "CGACT", "SET", Value::Int(0x00FF00)),
+            ],
+        ),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", Value::Str(b"T".to_vec())),
+                arg(&table, "CG", "TID", Value::Str(b"MISSING_MASK".to_vec())),
+                arg(&table, "CG", "T", Value::Int(128)),
+                arg(&table, "CG", "TA", Value::Int(128)),
+            ],
+        ),
+        VmEvent::FrameEnd { frame: 1 },
+    ];
+    gfx.consume_events(&events);
+
+    let store = TextureStore::new(
+        Box::new(MemSource::new(Codec::Cp932)),
+        Codec::Cp932,
+        vec![ImageFormat::Png],
+    );
+    let mut renderer = SoftRenderer::new(store);
+    let out = renderer.render_frame(&gfx.frame());
+    let i = ((12 * out.surface.width as usize) + 12) * 4;
+    assert_eq!(
+        out.surface.rgba[i + 1],
+        255,
+        "missing transition mask should degrade to drawing the layer directly"
+    );
+}
+
+#[test]
+fn missing_transition2_mask_degrades_to_linear_crossfade() {
+    let fmt = CommandTable {
+        version: 495,
+        commands: vec![
+            command("CG", &["ID", "FILE", "E", "A", "X", "Y", "Z", "SX", "SY"]),
+            command(
+                "CGACT",
+                &[
+                    "ID",
+                    "ID2",
+                    "ID3",
+                    "ID4",
+                    "RECTPAINT",
+                    "TRANSITION2",
+                    "SET",
+                    "SET2",
+                    "X",
+                    "Y",
+                ],
+            ),
+        ],
+        messages: Vec::new(),
+        key_table: Box::new([0u8; 256]),
+    };
+    let table = ParamTable::new(YscmTable::from_format(fmt).expect("synthetic yscm"));
+    let mut config = GfxConfig::new(Viewport::new(8, 8));
+    config.clear = Clear::explicit([0, 0, 0, 255]);
+    config.image_probe_order = vec![ImageFormat::Png];
+    let mut gfx = GfxState::new(table.clone(), config);
+
+    let events = vec![
+        VmEvent::FrameStart { frame: 1 },
+        // FROM = black, TO = solid white, MASK = missing file, DST = blue.
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", Value::Str(b"FROM".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(Vec::new())),
+                arg(&table, "CG", "E", Value::Int(0)),
+                arg(&table, "CG", "SX", Value::Int(8)),
+                arg(&table, "CG", "SY", Value::Int(8)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", Value::Str(b"FROM".to_vec())),
+                arg(&table, "CGACT", "RECTPAINT", Value::Int(1)),
+                arg(&table, "CGACT", "SET", Value::Int(0x000000)),
+            ],
+        ),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", Value::Str(b"TO".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(Vec::new())),
+                arg(&table, "CG", "E", Value::Int(0)),
+                arg(&table, "CG", "SX", Value::Int(8)),
+                arg(&table, "CG", "SY", Value::Int(8)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", Value::Str(b"TO".to_vec())),
+                arg(&table, "CGACT", "RECTPAINT", Value::Int(1)),
+                arg(&table, "CGACT", "SET", Value::Int(0xFFFFFF)),
+            ],
+        ),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", Value::Str(b"MASK".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(b"missing_rule.png".to_vec())),
+                arg(&table, "CG", "E", Value::Int(0)),
+                arg(&table, "CG", "SX", Value::Int(8)),
+                arg(&table, "CG", "SY", Value::Int(8)),
+            ],
+        ),
+        call(
+            1,
+            "CG",
+            vec![
+                arg(&table, "CG", "ID", Value::Str(b"DST".to_vec())),
+                arg(&table, "CG", "FILE", Value::Str(Vec::new())),
+                arg(&table, "CG", "SX", Value::Int(8)),
+                arg(&table, "CG", "SY", Value::Int(8)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", Value::Str(b"DST".to_vec())),
+                arg(&table, "CGACT", "RECTPAINT", Value::Int(1)),
+                arg(&table, "CGACT", "SET", Value::Int(0x0000FF)),
+            ],
+        ),
+        call(
+            1,
+            "CGACT",
+            vec![
+                arg(&table, "CGACT", "ID", Value::Str(b"FROM".to_vec())),
+                arg(&table, "CGACT", "ID2", Value::Str(b"TO".to_vec())),
+                arg(&table, "CGACT", "ID3", Value::Str(b"MASK".to_vec())),
+                arg(&table, "CGACT", "ID4", Value::Str(b"DST".to_vec())),
+                arg(&table, "CGACT", "TRANSITION2", Value::Int(1)),
+                arg(&table, "CGACT", "SET", Value::Int(256)),
+                arg(&table, "CGACT", "SET2", Value::Int(128)),
+                arg(&table, "CGACT", "X", Value::Int(0)),
+                arg(&table, "CGACT", "Y", Value::Int(0)),
+            ],
+        ),
+        VmEvent::FrameEnd { frame: 1 },
+    ];
+    gfx.consume_events(&events);
+
+    let store = TextureStore::new(
+        Box::new(MemSource::new(Codec::Cp932)),
+        Codec::Cp932,
+        vec![ImageFormat::Png],
+    );
+    let mut renderer = SoftRenderer::new(store);
+    let out = renderer.render_frame(&gfx.frame());
+    let i = ((4 * out.surface.width as usize) + 4) * 4;
+    assert_eq!(
+        &out.surface.rgba[i..i + 3],
+        &[255, 255, 255],
+        "missing transition2 mask should degrade to crossfade to TO instead of freezing on DST"
+    );
+}

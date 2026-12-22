@@ -1787,7 +1787,9 @@ fn apply_image_op(
         )?;
         let to = layer_image_ref(textures, snapshots, frame, to_id, st, None)?;
         let mask = match mask_id {
-            Some(mid) => Some(layer_image_ref(textures, snapshots, frame, mid, st, None)?),
+            // Missing/corrupt transition2 rule mask degrades cleanly to linear
+            // cross-fade instead of skipping the op and freezing the target layer.
+            Some(mid) => layer_image_ref(textures, snapshots, frame, mid, st, None).ok(),
             None => None,
         };
         // 目标底面:官方只写求交矩形,矩形外必须是目标旧像素。目标也是源
@@ -3040,8 +3042,10 @@ fn draw_transition(
     };
     let mask = match mask {
         Ok(image) => image,
-        Err(reason) => {
-            st.skip_op(op, reason);
+        // Missing/corrupt rule-mask asset degrades cleanly to direct layer draw
+        // (same fallback as `transition.to == None`) instead of hiding the layer.
+        Err(_) => {
+            draw_layer(textures, snapshots, frame, op, layer, dst, st);
             return;
         }
     };
