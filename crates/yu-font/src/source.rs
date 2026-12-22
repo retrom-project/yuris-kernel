@@ -914,20 +914,19 @@ impl FontSource {
 
     /// Baseline distance from the cell top at size `sy` (pixels, y-down).
     ///
-    /// GDI `TextOutA` draws into a bitmap whose top row is the font cell top;
-    /// the baseline sits at the font ascent (`lfHeight` = cell height). We use
-    /// the face's horizontal-header ascent scaled to `sy`, which is the same
-    /// quantity GDI uses for outline fonts. This is `Likely` (not byte-exact
-    /// with GDI's integer rounding); see `docs/font-contract.md` §8.
+    /// GDI `TextOutA` draws into a bitmap whose top row is the font cell top
+    /// (`lfHeight` = cell height), while `Rasterizer::rasterize` scales glyph
+    /// outlines by `units_per_em -> sy`. Prefer `OS/2` typographic metrics
+    /// (`sTypoAscender` / `sTypoDescender`) over raw `hhea` / `usWinAscent` so
+    /// fonts with inflated diacritic headroom (e.g. Noto Sans CJK's
+    /// `hhea.ascent = 1160` vs `sTypoAscender = 880` at `upem = 1000`) keep
+    /// their baseline inside the `sy` cell rather than shifting text downward
+    /// and clipping single-line nameplates; see `docs/font-contract.md` §8.
     pub fn ascent_px(&self, face: FaceId, sy: u16) -> Result<f32, Diag> {
         if sy == 0 {
             return Ok(0.0);
         }
-        self.with_face_data(face, |bytes, index| {
-            swash::FontRef::from_index(bytes, index as usize)
-                .map(|f| f.metrics(&[]).scale(f32::from(sy)).ascent)
-                .unwrap_or(0.0)
-        })
+        self.with_face_data(face, |bytes, index| em_cell_ascent_px(bytes, index, sy))
     }
 
     /// Legacy TrueType `kern` table, format 0, horizontal pairs.
@@ -950,6 +949,41 @@ impl FontSource {
                 .with_detail(format!("face index {} is not in this source", face.0))
         })
     }
+}
+
+/// Scale an ascender/descender pair into a `sy`-pixel em cell.
+///
+/// When `asc + desc <= upem`, the glyph design cell fits inside `sy` pixels so
+/// `asc / upem * sy` places the baseline identically to `MS Gothic` (`220/256`).
+/// When `asc + desc > upem`, normalize by `asc + desc` so `ascent + descent == sy`
+/// (matching GDI cell-height framing) instead of placing the baseline below `sy`.
+fn scale_cell_ascent(asc: i16, desc: i16, upem: u16, sy: u16) -> Option<f32> {
+    if asc <= 0 || upem == 0 {
+        return None;
+    }
+    let asc_f = f32::from(asc);
+    let desc_f = f32::from(desc.min(0)).abs();
+    let denom = (asc_f + desc_f).max(f32::from(upem));
+    Some(f32::from(sy) * (asc_f / denom))
+}
+
+fn em_cell_ascent_px(bytes: &[u8], index: u32, sy: u16) -> f32 {
+    if let Ok(face) = ttf_parser::Face::parse(bytes, index) {
+        let upem = face.units_per_em();
+        if let (Some(typo_asc), Some(typo_desc)) =
+            (face.typographic_ascender(), face.typographic_descender())
+        {
+            if let Some(px) = scale_cell_ascent(typo_asc, typo_desc, upem, sy) {
+                return px;
+            }
+        }
+        if let Some(px) = scale_cell_ascent(face.ascender(), face.descender(), upem, sy) {
+            return px;
+        }
+    }
+    swash::FontRef::from_index(bytes, index as usize)
+        .map(|f| f.metrics(&[]).scale(f32::from(sy)).ascent)
+        .unwrap_or(0.0)
 }
 
 /// Parse the first matching pair in a format-0 `kern` subtable.
@@ -1046,5 +1080,107 @@ mod tests {
     fn bad_font_bytes_are_a_diag_not_a_panic() {
         let err = FontSource::from_bytes(vec![0u8; 32], FaceOrigin::Embedded).unwrap_err();
         assert_eq!(err.code, code::font::BAD_FACE);
+    }
+
+    #[test]
+    fn scale_cell_ascent_preserves_em_cells_and_normalizes_inflated_spans() {
+        // MS Gothic: upem=256, asc=220, desc=-36 (span == upem) -> 220/256 * sy.
+        let ms = scale_cell_ascent(220, -36, 256, 32).unwrap();
+        assert!((ms - 27.5).abs() < 1e-4, "ms={ms}");
+
+        // Noto Sans CJK OS/2 typo: upem=1000, asc=880, desc=-120 -> 0.88 * sy.
+        let noto_typo = scale_cell_ascent(880, -120, 1000, 40).unwrap();
+        assert!((noto_typo - 35.2).abs() < 1e-4, "noto_typo={noto_typo}");
+
+        // Inflated hhea fallback without OS/2: upem=1000, asc=1160, desc=-288
+        // must normalize to 1160/(1160+288) * sy < sy, never > sy.
+        let inflated = scale_cell_ascent(1160, -288, 1000, 40).unwrap();
+        assert!(inflated > 0.0 && inflated < 40.0, "inflated={inflated}");
+        assert!(
+            (inflated - 40.0 * (1160.0 / 1448.0)).abs() < 1e-4,
+            "inflated={inflated}"
+        );
+
+        // Non-positive ascender or zero upem is rejected so caller falls back.
+        assert_eq!(scale_cell_ascent(0, -100, 1000, 40), None);
+        assert_eq!(scale_cell_ascent(-10, -100, 1000, 40), None);
+        assert_eq!(scale_cell_ascent(880, -120, 0, 40), None);
+    }
+
+    fn minimal_sfnt(
+        upem: u16,
+        hhea_asc: i16,
+        hhea_desc: i16,
+        os2_typo: Option<(i16, i16)>,
+    ) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&upem.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&hhea_asc.to_be_bytes());
+        hhea[6..8].copy_from_slice(&hhea_desc.to_be_bytes());
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"maxp", maxp),
+        ];
+        if let Some((typo_asc, typo_desc)) = os2_typo {
+            let mut os2 = vec![0u8; 78];
+            // version 0, fsSelection = REGULAR (USE_TYPO_METRICS clear)
+            os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+            os2[68..70].copy_from_slice(&typo_asc.to_be_bytes());
+            os2[70..72].copy_from_slice(&typo_desc.to_be_bytes());
+            tables.push((*b"OS/2", os2));
+        }
+        tables.sort_by_key(|(tag, _)| *tag);
+
+        let n = tables.len() as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&n.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut offset = 12usize + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            offset += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn em_cell_ascent_prefers_os2_typo_even_when_use_typo_bit_is_clear() {
+        // Noto Sans CJK style metrics: hhea=1160/-288 (1.448 em), OS/2 typo=880/-120 (1.0 em),
+        // USE_TYPO_METRICS bit clear. Must return 0.88 * sy rather than 1.16 * sy.
+        let sfnt = minimal_sfnt(1000, 1160, -288, Some((880, -120)));
+        let asc = em_cell_ascent_px(&sfnt, 0, 40);
+        assert!((asc - 35.2).abs() < 1e-4, "expected 35.2, got {asc}");
+
+        // Without OS/2 table, inflated hhea=1160/-288 must normalize into the sy cell.
+        let sfnt_no_os2 = minimal_sfnt(1000, 1160, -288, None);
+        let asc_hhea = em_cell_ascent_px(&sfnt_no_os2, 0, 40);
+        assert!(
+            (asc_hhea - 40.0 * (1160.0 / 1448.0)).abs() < 1e-4,
+            "expected {}, got {asc_hhea}",
+            40.0 * (1160.0 / 1448.0)
+        );
     }
 }
