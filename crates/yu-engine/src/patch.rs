@@ -636,6 +636,13 @@ impl GbkTextEvidence {
         if trimmed.len() < 6 {
             return;
         }
+        // Reject binary RPN expression payloads (embedded NUL / control bytes).
+        if trimmed
+            .iter()
+            .any(|&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        {
+            return;
+        }
         let non_ascii = trimmed.iter().filter(|&&b| b >= 0x80).count() as u64;
         if non_ascii < 4 {
             return;
@@ -723,6 +730,19 @@ fn detect_gbk_by_script_text(project: &Project) -> Option<String> {
 
     let key = project.resolve_script_key(None).ok()?;
     let source = project.open_source().ok()?;
+    let ysc_table = LookupKey::new(b"ysbin/ysc.ybn", CODEC)
+        .ok()
+        .and_then(|path| source.open(&path).ok())
+        .and_then(|bytes| yu_format::yscm::CommandTable::parse(&bytes, b"ysbin/ysc.ybn").ok());
+    let word_opcode = ysc_table
+        .as_ref()
+        .and_then(|table| {
+            table
+                .commands
+                .iter()
+                .position(|cmd| cmd.name.eq_ignore_ascii_case("WORD"))
+        })
+        .and_then(|idx| u8::try_from(idx).ok());
     let dir = LookupKey::new(b"ysbin", CODEC).ok()?;
     let mut names: Vec<(u64, Vec<u8>)> = source
         .list(&dir)
@@ -758,12 +778,23 @@ fn detect_gbk_by_script_text(project: &Project) -> Option<String> {
         let Some(script_id) = script_id_of_name(&name) else {
             continue;
         };
-        let Ok(script) = yu_rt::tables::ScriptFile::parse(script_id, &data, key.bytes) else {
+        let parsed = match ysc_table.as_ref() {
+            Some(table) => yu_rt::tables::ScriptFile::parse_with_table(
+                script_id, &data, key.bytes, table,
+            ),
+            None => yu_rt::tables::ScriptFile::parse(script_id, &data, key.bytes),
+        };
+        let Ok(script) = parsed else {
             continue;
         };
         total_bytes += size;
         let mut script_runs = 0u32;
         'windows: for pc in 0..script.group_count() {
+            if let Some(word_op) = word_opcode {
+                if script.group(pc).map(|g| g.opcode) != Some(word_op) {
+                    continue;
+                }
+            }
             for rec in script.group_windows(pc) {
                 if rec.slot != 0 || rec.length < 6 {
                     continue;
@@ -1853,5 +1884,39 @@ mod static_codec_scan_tests {
             }
         }
         assert!(!jp_ev.is_strong_gbk(), "CP932 Japanese dialogue must never trigger GBK");
+    }
+
+    #[test]
+    fn gbk_text_evidence_ignores_binary_rpn_payloads() {
+        let mut gbk_ev = GbkTextEvidence::default();
+        // Mix real GBK dialogue with binary RPN expression payloads that contain
+        // 0xff / embedded NUL bytes (which fail GBK decoding if not filtered out).
+        let rpn_samples: [&[u8]; 3] = [
+            b"H\x03\x00@y\x10L\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00M\x12\x00\"es.BT.ID.OF\"",
+            b"M\x13\x00\"es.FONT.COLOR.SET\"I\x04\x00\xff\xff\xff\x00B\x01\x00",
+            b"V\x03\x00$\x7f\x00W\x02\x00\xef\x00)\x01\x00\x00+\x00\x00",
+        ];
+        for _ in 0..40 {
+            for rpn in rpn_samples {
+                gbk_ev.feed(rpn);
+            }
+        }
+        assert_eq!(gbk_ev.gbk_valid, 0);
+        assert_eq!(gbk_ev.gbk_invalid, 0, "RPN payloads must be skipped before GBK decoding");
+
+        let gbk_lines = [
+            "连月亮都看不见的漆黑夜晚。角鹿彰护藏身于阴影之中。",
+            "就像被牵引到极限的弓弦，被挤压的肌肉无声地颤抖着。",
+            "他保持着警戒的姿势纹丝不动，像苦行僧一样等待时机。",
+            "那段激情岁月里，他信仰正义，心中抱有着骄傲与信念。",
+        ];
+        for _ in 0..5 {
+            for line in gbk_lines {
+                let bytes = Codec::Gbk.encode(line, b"test").unwrap();
+                gbk_ev.feed(&bytes);
+            }
+        }
+        assert!(gbk_ev.is_strong_gbk(), "GBK dialogue mixed with RPN must still detect GBK");
+        assert_eq!(gbk_ev.gbk_invalid, 0);
     }
 }
