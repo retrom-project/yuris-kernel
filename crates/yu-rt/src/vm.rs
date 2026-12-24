@@ -222,6 +222,8 @@ pub struct BootConfig {
     pub display: DisplayConfig,
     /// 运行时翻译表(宿主从 `translate.json` 装载;`None` = 零行为变化)。
     pub translation: Option<crate::translation::TranslationTable>,
+    /// Retrom 外部 `RTXTTHK1` 文本翻译字典(`None` = 零行为变化)。
+    pub text_hook: Option<crate::text_hook::TextHook>,
 }
 
 /// 宿主注入的路径系统变量(`basic/svariable.html`)。
@@ -262,6 +264,7 @@ impl Default for BootConfig {
             codecs: CodecConfig::default(),
             display: DisplayConfig::default(),
             translation: None,
+            text_hook: None,
         }
     }
 }
@@ -733,9 +736,11 @@ pub struct Vm {
     /// 路径/文件名 codec(通常 CP932;补丁不改文件名)。
     name_codec: yu_format::Codec,
     /// 显示层配置(逐脚本 codec/隧道;不参与执行)。
-    display: DisplayConfig,
+    pub(crate) display: DisplayConfig,
     /// 运行时翻译表(三个入口共享;见 [`crate::translation`])。
     pub(crate) translation: Option<crate::translation::TranslationTable>,
+    /// 外部 `RTXTTHK1` 文本翻译钩子(见 [`crate::text_hook`])。
+    pub(crate) text_hook: Option<crate::text_hook::TextHook>,
     /// `@_MENUCODE`(手册:最後に選択されたメニュー項目の CODE 値;○ 可赋值)。
     menu_code: i64,
     /// `@_WINDOW_EXEC_MAX/MIN/CLOSE/CAPTION`:窗口按钮/尺寸事件的按下状态。
@@ -1050,6 +1055,7 @@ impl Vm {
             name_codec: cfg.codecs.name,
             display: cfg.display,
             translation: cfg.translation,
+            text_hook: cfg.text_hook,
             menu_code: 0,
             window_exec_max: 0,
             window_exec_min: 0,
@@ -1871,6 +1877,150 @@ impl Vm {
                 table.call_count(),
             )
         })
+    }
+
+    /// 注入/替换外部 `RTXTTHK1` 文本钩子(`None` 关闭)。
+    pub fn set_text_hook(&mut self, text_hook: Option<crate::text_hook::TextHook>) {
+        self.text_hook = text_hook;
+    }
+
+    #[inline]
+    pub(crate) fn has_active_text_hook(&self) -> bool {
+        self.text_hook
+            .as_ref()
+            .is_some_and(crate::text_hook::TextHook::has_text_rules)
+    }
+
+    /// Decodes `bytes` via `self.display`, resolves through `text_hook.resolve_text`,
+    /// and re-encodes via `self.display` when matched.
+    pub(crate) fn translate_hook_text_bytes(&self, bytes: Vec<u8>) -> Vec<u8> {
+        let Some(hook) = self.text_hook.as_ref() else {
+            return bytes;
+        };
+        if !hook.has_text_rules() || bytes.is_empty() {
+            return bytes;
+        }
+        let decoded = crate::text_hook::decode_display_text(&bytes, &self.display);
+        match hook.resolve_text(&decoded, None) {
+            Some(resolved) => crate::text_hook::encode_display_text(&resolved, &self.display),
+            None => bytes,
+        }
+    }
+
+    /// Translates a `GOSUB` string argument using `self.text_hook` based on the target
+    /// label name in `windows[0]`. Never translates labels, paths, `es.*` / `■` markers,
+    /// or asset/layer/key helper calls.
+    pub(crate) fn translate_gosub_arg_with_hook(
+        &self,
+        label_bytes: &[u8],
+        ty: crate::expr::ParamTy,
+        value: Value,
+    ) -> Value {
+        let Some(hook) = self.text_hook.as_ref() else {
+            return value;
+        };
+        if !hook.has_text_rules() {
+            return value;
+        }
+        let Value::Str(ref bytes) = value else {
+            return value;
+        };
+        if bytes.is_empty() {
+            return value;
+        }
+
+        let label = String::from_utf8_lossy(label_bytes);
+        let upper = label.trim().to_ascii_uppercase();
+        let mode = classify_gosub_label(&upper);
+        match mode {
+            GosubHookMode::Denied => return value,
+            GosubHookMode::General if ty != crate::expr::ParamTy::Str => return value,
+            GosubHookMode::Speaker | GosubHookMode::ExplicitText
+                if !matches!(ty, crate::expr::ParamTy::Str | crate::expr::ParamTy::Raw) =>
+            {
+                return value;
+            }
+            _ => {}
+        }
+
+        // Never rewrite real jump label arguments (e.g. choice jump targets in ES.SEL.SET
+        // or general helpers). `es.CHAR.NAME` carries character names, not jump labels.
+        if mode != GosubHookMode::Speaker && self.find_label_target(bytes).is_some() {
+            return value;
+        }
+
+        let decoded = crate::text_hook::decode_display_text(bytes, &self.display);
+        if looks_like_non_text_arg(&decoded) {
+            return value;
+        }
+
+        let resolved = match mode {
+            GosubHookMode::Speaker => hook.resolve_speaker(&decoded),
+            GosubHookMode::ExplicitText | GosubHookMode::General => {
+                hook.resolve_text(&decoded, None)
+            }
+            GosubHookMode::Denied => None,
+        };
+        match resolved {
+            Some(mapped) => Value::Str(crate::text_hook::encode_display_text(&mapped, &self.display)),
+            None => value,
+        }
+    }
+
+    /// Multi-character UI text fallback for `CGACT[TEXT=1 SETSTR=...]`.
+    /// Skips single-character dialogue draws (`chars.count() < 2`) so character-by-character
+    /// dialogue renderers (`es_Text`) are never interfered with.
+    pub(crate) fn apply_text_hook_to_cgact(&self, cmd: &Cmd, args: &mut [crate::event::ArgValue]) {
+        let Some(hook) = self.text_hook.as_ref() else {
+            return;
+        };
+        if !hook.has_text_rules() {
+            return;
+        }
+        let names: &[String] = &cmd.param_names;
+        let Some(text_slot) = names
+            .iter()
+            .position(|n| n == "TEXT")
+            .and_then(|i| u8::try_from(i).ok())
+        else {
+            return;
+        };
+        let text_enabled = args.iter().rev().find(|a| a.slot == text_slot).is_some_and(|a| {
+            match &a.value {
+                Value::Int(i) => *i != 0,
+                Value::Float(f) => *f != 0.0,
+                Value::Str(b) => !b.is_empty(),
+            }
+        });
+        if !text_enabled {
+            return;
+        }
+        let Some(setstr_slot) = names
+            .iter()
+            .position(|n| n == "SETSTR")
+            .and_then(|i| u8::try_from(i).ok())
+        else {
+            return;
+        };
+        for arg in args.iter_mut() {
+            if arg.slot != setstr_slot {
+                continue;
+            }
+            let Value::Str(ref bytes) = arg.value else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            let decoded = crate::text_hook::decode_display_text(bytes, &self.display);
+            if decoded.trim().chars().count() < 2 || looks_like_non_text_arg(&decoded) {
+                continue;
+            }
+            if let Some(resolved) = hook.resolve_text(&decoded, None) {
+                arg.value =
+                    Value::Str(crate::text_hook::encode_display_text(&resolved, &self.display));
+            }
+        }
     }
 
     /// 注入目标层表面宽高(引擎每 tick 从 gfx 当前状态查询后推入)。
@@ -4373,6 +4523,72 @@ fn build_param_plans(
                 .collect()
         })
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GosubHookMode {
+    Speaker,
+    ExplicitText,
+    General,
+    Denied,
+}
+
+fn classify_gosub_label(upper: &str) -> GosubHookMode {
+    if upper == "ES.CHAR.NAME" {
+        return GosubHookMode::Speaker;
+    }
+    if matches!(
+        upper,
+        "ES.SEL.SET"
+            | "ES.CSEL.SET"
+            | "ES.BT.NAME.SET"
+            | "ES.DIALOG.YESNO.SET"
+            | "ES._MES"
+    ) {
+        return GosubHookMode::ExplicitText;
+    }
+    if upper == "ES.SP"
+        || upper.starts_with("ES.SP.")
+        || upper == "ES.BT.KEY.SET"
+        || upper == "ES.SEL.GO"
+        || upper.starts_with("ES.CG.")
+        || upper.starts_with("ES.SND.")
+        || upper.starts_with("ES.BGM.")
+        || upper.starts_with("ES.SE.")
+        || upper.starts_with("ES.VO.")
+        || upper.starts_with("ES.BG.")
+        || upper.starts_with("ES.FONT.")
+        || upper.starts_with("ES.CHAR.NAME.MARK.")
+    {
+        return GosubHookMode::Denied;
+    }
+    GosubHookMode::General
+}
+
+fn looks_like_non_text_arg(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('\u{25A0}') || trimmed.starts_with('#') {
+        return true;
+    }
+    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("es.") {
+        return true;
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(":/") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for ext in [
+        ".png", ".bmp", ".jpg", ".jpeg", ".tga", ".ogg", ".wav", ".opus", ".ypf", ".yst", ".ybn",
+        ".txt", ".ymv", ".mpg", ".mpeg", ".ttf", ".otf", ".ycg", ".cg", ".ydg", ".sd", ".ini",
+    ] {
+        if lower.ends_with(ext) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

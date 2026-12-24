@@ -17,7 +17,13 @@ impl Vm {
         if cmd.windows.is_empty() {
             return Err(windows_error(cmd, "至少需要 # 标签窗口").into());
         }
-        let label = self.label_from_window(st, cmd, 0)?;
+        let hook_active = self.has_active_text_hook();
+        let (label, label_name) = if hook_active {
+            let (target, name) = self.label_from_window_with_name(st, cmd, 0)?;
+            (target, Some(name))
+        } else {
+            (self.label_from_window(st, cmd, 0)?, None)
+        };
         // 参数:窗口 kind ≥ 1 对应 PINT/PFLT/PSTRn(名字来自工程 ysc)。
         let mut frame = GosubFrame::new(st.script_id, st.pc, st.base_a);
         let mut arg_ord = 0u32;
@@ -30,9 +36,23 @@ impl Vm {
             let value = self.eval_window(st, w)?;
             // 运行时翻译:角色注册(`es.CHAR.NAME`)与选项等按调用点 +
             // 求值顺序替换字符串参数。只改 Str;数字/浮点原样通过。
-            let value = match self.translation.as_mut() {
-                Some(table) => table.translate_call_arg(st.script_id, cmd.pc, arg_ord, value),
-                None => value,
+            let (value, table_hit) = match self.translation.as_mut() {
+                Some(table) => {
+                    let prev_hits = table.stats().call_hits;
+                    let mapped = table.translate_call_arg(st.script_id, cmd.pc, arg_ord, value);
+                    let hit = table.stats().call_hits > prev_hits;
+                    (mapped, hit)
+                }
+                None => (value, false),
+            };
+            let value = if !table_hit {
+                if let Some(name) = label_name.as_deref() {
+                    self.translate_gosub_arg_with_hook(name, ty, value)
+                } else {
+                    value
+                }
+            } else {
+                value
             };
             arg_ord += 1;
             let slots = frame.slots_mut();
@@ -775,6 +795,78 @@ impl Vm {
             )
             .into()),
         }
+    }
+
+    /// Resolves a `GOSUB` target label together with its raw label name bytes without
+    /// double-evaluating the label window expression.
+    pub(crate) fn label_from_window_with_name(
+        &mut self,
+        st: &ExecState,
+        cmd: &Cmd,
+        index: usize,
+    ) -> Result<(crate::vm::LabelTarget, Vec<u8>), VmError> {
+        let w = cmd
+            .windows
+            .get(index)
+            .ok_or_else(|| windows_error(cmd, "缺少标签窗口"))?;
+        if let Some(hit) = w.const_label {
+            let name = match &w.const_value {
+                Some(Value::Str(bytes)) => bytes.clone(),
+                _ => self.label_name_by_target(hit).unwrap_or_default(),
+            };
+            return Ok((hit, name));
+        }
+        let constant = w
+            .instrs
+            .as_deref()
+            .map(|instrs| instrs.iter().all(|i| !matches!(i.op, 0x48 | 0x56 | 0x76)))
+            .unwrap_or(false);
+        let site = (st.script_id, cmd.pc);
+        if constant {
+            if let Some(hit) = self.label_cache.get(&site).copied() {
+                let name = self.label_name_by_target(hit).unwrap_or_default();
+                return Ok((hit, name));
+            }
+        }
+        let value = self.eval_window(st, w)?;
+        let Value::Str(name) = value else {
+            return Err(diag::fatal(
+                code::rt::VAR_TYPE,
+                Boundary::Script,
+                format!("标签参数必须是字符串,得到 {}", value.type_name()),
+            )
+            .into());
+        };
+        if name.is_empty() {
+            return Err(diag::fatal(
+                code::rt::LABEL,
+                Boundary::Script,
+                "标签不存在:(空标签)".to_string(),
+            )
+            .into());
+        }
+        let target = self.find_label_target(&name).ok_or_else(|| {
+            let d = diag::fatal(
+                code::rt::LABEL,
+                Boundary::Script,
+                format!("标签不存在:{}", cp932_lossy(&name)),
+            );
+            VmError::Fatal(d)
+        })?;
+        if constant {
+            self.label_cache.insert(site, target);
+        }
+        Ok((target, name))
+    }
+
+    fn label_name_by_target(&self, target: crate::vm::LabelTarget) -> Option<Vec<u8>> {
+        self.tables
+            .boot
+            .labels
+            .labels
+            .iter()
+            .find(|l| u32::from(l.script_id) == target.script_id && l.pc == target.pc)
+            .map(|l| l.name_bytes.clone())
     }
 
     /// [`Self::label_from_window`] 的共享实现。

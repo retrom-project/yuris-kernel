@@ -695,6 +695,7 @@ mod tests {
             letstr_target: None,
             ignored_params: Vec::new(),
             codec: yu_format::Codec::Cp932,
+            tunnel: None,
         }
     }
 
@@ -714,6 +715,7 @@ mod tests {
             letstr_target: None,
             ignored_params: Vec::new(),
             codec: yu_format::Codec::Cp932,
+            tunnel: None,
         }
     }
 

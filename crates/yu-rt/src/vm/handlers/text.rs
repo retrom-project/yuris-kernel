@@ -271,7 +271,21 @@ impl Vm {
                 continue;
             }
             // `_` 的表达式值已是 `Str` 时直接搬字节(#81)。
-            let bytes = into_str_bytes(self.eval_window(st, w)?)?;
+            let mut bytes = into_str_bytes(self.eval_window(st, w)?)?;
+            if let Some(hook) = self.text_hook.as_ref() {
+                if hook.has_text_rules() && !bytes.is_empty() {
+                    let decoded = crate::text_hook::decode_display_text(&bytes, &self.display);
+                    let trimmed = decoded.trim();
+                    let is_only_ctrl_or_ws =
+                        decoded.chars().all(|c| c.is_control() || c.is_whitespace());
+                    if !is_only_ctrl_or_ws && trimmed.chars().count() >= 2 {
+                        if let Some(resolved) = hook.resolve_text(&decoded, None) {
+                            bytes =
+                                crate::text_hook::encode_display_text(&resolved, &self.display);
+                        }
+                    }
+                }
+            }
             // 官方先判 `_TEXT` 缓冲上限,再判源串长度(v555 `0x455d9a`
             // → `0x455da6`);两者同时越界时先报 0x18e70。
             if self.text.bytes.len() + bytes.len() >= 0x1FFE {
@@ -333,7 +347,17 @@ impl Vm {
         let translated = self
             .translation
             .as_mut()
-            .and_then(|table| table.lookup_word(st.script_id, cmd.pc));
+            .and_then(|table| table.lookup_word(st.script_id, cmd.pc))
+            .or_else(|| {
+                let hook = self.text_hook.as_ref()?;
+                if !hook.has_text_rules() || w.payload.is_empty() {
+                    return None;
+                }
+                let decoded = crate::text_hook::decode_display_text(&w.payload, &self.display);
+                let id = format!("word:s{}:pc{}", st.script_id, cmd.pc);
+                let resolved = hook.resolve_text(&decoded, Some(&id))?;
+                Some(crate::text_hook::encode_display_text(&resolved, &self.display))
+            });
         let payload = translated.unwrap_or_else(|| w.payload.clone());
         if self.text.bytes.len() + payload.len() > 0x1FFE {
             self.report(diag::recoverable(

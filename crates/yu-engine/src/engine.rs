@@ -401,6 +401,8 @@ pub struct EngineOptions {
     /// `GOSUB` 参数坐标替换;文件外文本保持原样。译文按当前补丁显示
     /// codec 编码,CP932 工程自动分配 SJIS 隧道码。
     pub translate: Option<std::path::PathBuf>,
+    /// Retrom 外部 `RTXTTHK1` 运行时文本翻译字典(`None` = 零行为变化)。
+    pub text_hook: Option<yu_rt::TextHook>,
     /// 全屏影片解码后端(跨平台设置,见
     /// [`yu_rt::event::MovieBackend`])。默认 `Auto`:有宿主注入的外置
     /// 后端就优先用,`open` 失败回退内置 pl_mpeg;`Builtin` 只用内置;
@@ -454,6 +456,7 @@ impl Default for EngineOptions {
             with_icon: false,
             patch: crate::patch::PatchSelection::default(),
             translate: None,
+            text_hook: None,
             movie_backend: yu_rt::event::MovieBackend::Auto,
             movie_external_factory: None,
             compat: CompatMode::Auto,
@@ -1083,7 +1086,7 @@ impl Engine {
         let boot_started = Instant::now();
         // 翻译模式默认打开系统字体缺字回退:CP932 隧道码解出的汉字不一定
         // 在游戏原字体里,没有回退会画成空白。未翻译模式保持既有调参。
-        if opts.translate.is_some() {
+        if opts.translate.is_some() || opts.text_hook.is_some() {
             opts.tuning.font_fallback = true;
         }
         // 兼容模式在 boot 前落到工程数据源:`Auto` 先严格启动,失败再按
@@ -1141,6 +1144,9 @@ impl Engine {
             display,
             patch_font,
         } = boot_bundle;
+        // 外部 TextHook 启用 CJK 字体优先权时,若宿主已注入字体字节,锁定
+        // 宿主字体使其优先于游戏自带日文字体与脚本 FONT[NAME=...] 覆盖。
+        apply_text_hook_font_priority(&mut opts);
         // 补丁字体必须在渲染器创建/任何文字绘制前落入字体选择:补丁正文是
         // CP932 载体字,只有随包字体能映射到目标字形。FONTCHANGER 同型 =
         // 强制全部 FONT 请求,不能只设默认(脚本点名字体/`FONT NO` 会绕过)。
@@ -3509,12 +3515,14 @@ impl Engine {
             save_host,
             viewport,
             capture_bridge,
+            display,
             ..
         } = boot(&self.project, &restart_opts)?;
         self.boot_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.vm = Some(vm);
         self.state = Some(state);
         self.sound = sound;
+        self.renderer.set_text_tunnel(display.tunnel);
         self.movie_audio_file = None;
         self.movie_audio_buf.clear();
         self.movie_audio_samples = 0;
@@ -3774,6 +3782,22 @@ impl SoundLoader for VfsSoundLoader {
     }
 }
 
+/// 外部 `RTXTTHK1` 文本钩子启用 `font_priority` 且宿主提供字体字节时,
+/// 锁定宿主 CJK 字体以避免被游戏自带日文字体或脚本 `FONT[NAME=...]` 覆盖。
+fn apply_text_hook_font_priority(opts: &mut EngineOptions) {
+    let want_priority = opts
+        .text_hook
+        .as_ref()
+        .is_some_and(yu_rt::TextHook::font_priority);
+    if !want_priority || opts.font_bytes.is_empty() {
+        return;
+    }
+    if opts.font == FontChoice::Script {
+        opts.font = FontChoice::HostFont(0);
+    }
+    opts.font_lock = true;
+}
+
 /// 把补丁自带字体落到宿主字体选择上(FONTCHANGER 同型)。
 ///
 /// 优先级:
@@ -4016,6 +4040,21 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         }
         None => None,
     };
+    // 外部 RTXTTHK1 TextHook:为显示 codec 不可直接编码的译文字符扩展低尾字节
+    // 隧道表(不碰撞标准 CP932 尾字节 >=0x40,无需全包扫描),并把扩展结果同时
+    // 交给 VM (`BootConfig::display`) 与渲染器 (`BootBundle::display`)。
+    if let Some(hook) = opts.text_hook.as_ref() {
+        let added = yu_rt::text_hook::extend_display_tunnel(&mut display, hook)
+            .map_err(|err| Failure::runtime(format!("text_hook 隧道扩展失败: {err}")))?;
+        if added > 0 {
+            log::info!(
+                target: "yu-cli::engine",
+                "text_hook: extended {} tunnel with +{added} code points (total={})",
+                display.default.as_str(),
+                display.tunnel.as_ref().map_or(0, |t| t.len())
+            );
+        }
+    }
     // 补丁字体与编码路线正交(FONTCHANGER 同型):由宿主在渲染器初始化前
     // 强制注入;profile 只带路径与证据,不在这里读 9MiB 字体。
     let patch_font = patch_profile.font.clone();
@@ -4053,6 +4092,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         codecs: patch_profile.codecs(),
         display: display.clone(),
         translation,
+        text_hook: opts.text_hook.clone(),
         math3d_position_scale: resolve_math3d_scale(opts, project),
         ..BootConfig::default()
     };
@@ -4694,5 +4734,60 @@ mod patch_font_engine_tests {
         assert_eq!(CompatMode::Auto.checksum_policy(), ChecksumPolicy::Strict);
         assert_eq!(CompatMode::Loose.checksum_policy(), ChecksumPolicy::Loose);
         assert_eq!(CompatMode::Strict.checksum_policy(), ChecksumPolicy::Strict);
+    }
+
+    #[test]
+    fn text_hook_font_priority_locks_host_font_only_when_enabled_with_font_bytes() {
+        let priority_hook =
+            yu_rt::TextHook::parse(&yu_rt::TextHook::encode(true, &[], &[], &[])).unwrap();
+        let non_priority_hook =
+            yu_rt::TextHook::parse(&yu_rt::TextHook::encode(false, &[], &[], &[])).unwrap();
+
+        // font_priority=true + bundled host font bytes => promotes Script -> HostFont(0) and locks.
+        let mut opts = EngineOptions {
+            font_bytes: vec![vec![0u8; 4]],
+            font: FontChoice::Script,
+            font_lock: false,
+            text_hook: Some(priority_hook.clone()),
+            ..EngineOptions::default()
+        };
+        apply_text_hook_font_priority(&mut opts);
+        assert_eq!(opts.font, FontChoice::HostFont(0));
+        assert!(opts.font_lock);
+
+        // font_priority=true + HostFont(0) already selected => locks.
+        let mut opts = EngineOptions {
+            font_bytes: vec![vec![0u8; 4]],
+            font: FontChoice::HostFont(0),
+            font_lock: false,
+            text_hook: Some(priority_hook.clone()),
+            ..EngineOptions::default()
+        };
+        apply_text_hook_font_priority(&mut opts);
+        assert_eq!(opts.font, FontChoice::HostFont(0));
+        assert!(opts.font_lock);
+
+        // font_priority=true without host font bytes => leaves unlocked.
+        let mut opts = EngineOptions {
+            font_bytes: Vec::new(),
+            font: FontChoice::Script,
+            font_lock: false,
+            text_hook: Some(priority_hook),
+            ..EngineOptions::default()
+        };
+        apply_text_hook_font_priority(&mut opts);
+        assert_eq!(opts.font, FontChoice::Script);
+        assert!(!opts.font_lock);
+
+        // font_priority=false with host font bytes => leaves unlocked.
+        let mut opts = EngineOptions {
+            font_bytes: vec![vec![0u8; 4]],
+            font: FontChoice::HostFont(0),
+            font_lock: false,
+            text_hook: Some(non_priority_hook),
+            ..EngineOptions::default()
+        };
+        apply_text_hook_font_priority(&mut opts);
+        assert!(!opts.font_lock);
     }
 }

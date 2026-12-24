@@ -975,6 +975,40 @@ fn resolve_overlay_font_entry(
     Ok((exact_path, len))
 }
 
+fn parse_optional_text_hook(raw: Option<Vec<u8>>) -> Result<Option<yu_rt::TextHook>, String> {
+    let Some(bytes) = raw else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    yu_rt::TextHook::parse(&bytes)
+        .map(Some)
+        .map_err(|err| format!("YURIS_TEXT_HOOK_INVALID: {err}"))
+}
+
+fn configure_host_fonts(
+    opts: &mut EngineOptions,
+    overlay_font_bytes: Option<Vec<u8>>,
+    font_bytes: &[u8],
+    text_hook: Option<&yu_rt::TextHook>,
+) {
+    if let Some(overlay_font) = overlay_font_bytes {
+        opts.font_bytes.push(overlay_font);
+        if !font_bytes.is_empty() {
+            opts.font_bytes.push(font_bytes.to_vec());
+        }
+        opts.font = FontChoice::HostFont(0);
+        opts.font_lock = true;
+    } else if !font_bytes.is_empty() {
+        opts.font_bytes = vec![font_bytes.to_vec()];
+        opts.font = FontChoice::HostFont(0);
+        if text_hook.is_some_and(yu_rt::TextHook::font_priority) {
+            opts.font_lock = true;
+        }
+    }
+}
+
 #[wasm_bindgen]
 impl WebEngine {
     #[wasm_bindgen(constructor)]
@@ -988,10 +1022,14 @@ impl WebEngine {
         canvas_js: JsValue,
         overlay_roots_js: JsValue,
         overlay_font_path: Option<String>,
+        text_hook: Option<Vec<u8>>,
     ) -> Result<WebEngine, JsValue> {
         #[cfg(target_arch = "wasm32")]
         yu_log::clock::set_live_clock_us(wasm_live_clock_us);
         yu_log::clock::set_now_ms(0.0);
+
+        let parsed_text_hook =
+            parse_optional_text_hook(text_hook).map_err(|e| JsValue::from_str(&e))?;
 
         let files_arr = Array::from(&files_js);
         let mut game_files: Vec<(String, u64)> = Vec::with_capacity(files_arr.length() as usize);
@@ -1082,17 +1120,13 @@ impl WebEngine {
         };
         opts.tuning.prefetch = false;
         opts.tuning.font_fallback = true;
-        if let Some(overlay_font) = overlay_font_bytes {
-            opts.font_bytes.push(overlay_font);
-            if !font_bytes.is_empty() {
-                opts.font_bytes.push(font_bytes.to_vec());
-            }
-            opts.font = FontChoice::HostFont(0);
-            opts.font_lock = true;
-        } else if !font_bytes.is_empty() {
-            opts.font_bytes = vec![font_bytes.to_vec()];
-            opts.font = FontChoice::HostFont(0);
-        }
+        configure_host_fonts(
+            &mut opts,
+            overlay_font_bytes,
+            font_bytes,
+            parsed_text_hook.as_ref(),
+        );
+        opts.text_hook = parsed_text_hook;
 
         let (mut presenter, gpu_info) = if let Some((gpu_ctx, presenter)) = gpu_setup {
             let info = format!(
@@ -1667,5 +1701,66 @@ mod tests {
                 .unwrap_err(),
             "YURIS_OVERLAY_FONT_MISSING"
         );
+    }
+
+    #[test]
+    fn parse_optional_text_hook_validates_and_rejects_malformed_bytes() {
+        assert!(parse_optional_text_hook(None).unwrap().is_none());
+        assert!(parse_optional_text_hook(Some(Vec::new())).unwrap().is_none());
+
+        let valid = yu_rt::TextHook::encode(true, &[("優理", "优理")], &[], &[("おはよう", "早上好")]);
+        let parsed = parse_optional_text_hook(Some(valid)).unwrap().expect("parsed hook");
+        assert!(parsed.font_priority());
+        assert!(parsed.has_text_rules());
+
+        let err = parse_optional_text_hook(Some(b"NOT_A_HOOK".to_vec())).unwrap_err();
+        assert!(
+            err.starts_with("YURIS_TEXT_HOOK_INVALID:"),
+            "unexpected error prefix: {err}"
+        );
+    }
+
+    #[test]
+    fn host_font_lock_respects_text_hook_font_priority_and_overlay_font() {
+        let priority_hook =
+            yu_rt::TextHook::parse(&yu_rt::TextHook::encode(true, &[], &[], &[])).unwrap();
+        let non_priority_hook =
+            yu_rt::TextHook::parse(&yu_rt::TextHook::encode(false, &[], &[], &[])).unwrap();
+
+        // font_priority=true, no overlay font, bundled CJK font present => font_lock = true.
+        let mut opts = EngineOptions::default();
+        configure_host_fonts(&mut opts, None, b"cjk-font", Some(&priority_hook));
+        assert_eq!(opts.font, FontChoice::HostFont(0));
+        assert!(opts.font_lock);
+        assert_eq!(opts.font_bytes, vec![b"cjk-font".to_vec()]);
+
+        // font_priority=false, no overlay font => font_lock stays false.
+        let mut opts = EngineOptions::default();
+        configure_host_fonts(&mut opts, None, b"cjk-font", Some(&non_priority_hook));
+        assert_eq!(opts.font, FontChoice::HostFont(0));
+        assert!(!opts.font_lock);
+
+        // No text_hook => font_lock stays false.
+        let mut opts = EngineOptions::default();
+        configure_host_fonts(&mut opts, None, b"cjk-font", None);
+        assert!(!opts.font_lock);
+
+        // Empty bundled font => font_lock stays false even if font_priority=true.
+        let mut opts = EngineOptions::default();
+        configure_host_fonts(&mut opts, None, b"", Some(&priority_hook));
+        assert!(!opts.font_lock);
+        assert!(opts.font_bytes.is_empty());
+
+        // Overlay font active => overlay font stays primary at HostFont(0) and locked.
+        let mut opts = EngineOptions::default();
+        configure_host_fonts(
+            &mut opts,
+            Some(b"overlay-font".to_vec()),
+            b"cjk-font",
+            Some(&priority_hook),
+        );
+        assert_eq!(opts.font, FontChoice::HostFont(0));
+        assert!(opts.font_lock);
+        assert_eq!(opts.font_bytes, vec![b"overlay-font".to_vec(), b"cjk-font".to_vec()]);
     }
 }

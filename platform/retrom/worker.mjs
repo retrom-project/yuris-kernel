@@ -178,6 +178,7 @@ async function start(message) {
     canvas,
     Array.isArray(message.overlayRoots) ? message.overlayRoots : [],
     message.overlayFontPath || null,
+    message.textHook ? new Uint8Array(message.textHook) : undefined,
   );
   usesGpu = Boolean(engine.uses_gpu());
   lastWidth = engine.width();

@@ -209,12 +209,18 @@ impl Vm {
         path: &[u8],
         lines: Vec<Vec<u8>>,
     ) -> Vec<Vec<u8>> {
-        if self.translation.is_none() {
+        let hook_active = self.has_active_text_hook();
+        if self.translation.is_none() && !hook_active {
             return lines;
         }
         let codec = self.script_text_codec(st.script_id);
         let (chars, _) = codec.decode_lossy(path);
         let file: String = chars.into_iter().collect();
+        let norm_file = crate::translation::normalize_scenario_path(&file);
+        let tunnel_ref = (codec == self.display.codec())
+            .then_some(self.display.tunnel.as_ref())
+            .flatten()
+            .cloned();
         let mut state = yu_format::scenario::LineState::default();
         let mut out = Vec::with_capacity(lines.len());
         for (index, line) in lines.into_iter().enumerate() {
@@ -223,39 +229,219 @@ impl Vm {
                 .translation
                 .as_mut()
                 .and_then(|table| table.lookup_scenario(&file, line_no));
-            let Some(units) = units else {
+            if let Some(units) = units {
+                let replacements: Vec<yu_format::scenario::Replacement<'_>> = units
+                    .iter()
+                    .map(|unit| yu_format::scenario::Replacement {
+                        seq: unit.seq,
+                        kind: unit.kind,
+                        name: &unit.name,
+                        bytes: &unit.bytes,
+                    })
+                    .collect();
+                match yu_format::scenario::rewrite_line(codec, &line, &mut state, &replacements) {
+                    Ok(rewritten) => out.push(rewritten),
+                    Err(error) => {
+                        if let Some(table) = self.translation.as_mut() {
+                            table.note_rewrite_error();
+                        }
+                        self.report(diag::recoverable(
+                            code::rt::TEXT_FILE,
+                            Boundary::Script,
+                            format!("翻译行重写失败 {file} line {line_no}: {error}(保留原行)"),
+                        ));
+                        out.push(line);
+                    }
+                }
+                continue;
+            }
+            if !hook_active {
                 // 该行没有译文,但 `scan_units` 的副作用是推进块注释状态;
                 // 返回的 span 本行不用(良性丢弃,不是错误吞掉)。
                 let _ = yu_format::scenario::scan_units(codec, &line, &mut state);
                 out.push(line);
                 continue;
-            };
-            let replacements: Vec<yu_format::scenario::Replacement<'_>> = units
+            }
+            let mut probe_state = state;
+            let scanned = yu_format::scenario::scan_units(codec, &line, &mut probe_state);
+            let mut encoded_edits: Vec<(u32, yu_format::scenario::UnitKind, Vec<u8>, Vec<u8>)> =
+                Vec::new();
+            if let Some(hook) = self.text_hook.as_ref() {
+                let tc = match tunnel_ref.as_ref() {
+                    Some(t) => yu_format::text::TextCodec::with_tunnel(codec, t),
+                    None => yu_format::text::TextCodec::new(codec),
+                };
+                for unit in &scanned {
+                    let raw = &line[unit.text_start..unit.text_end];
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let decoded: String = tc.decode_lossy(raw).0.into_iter().collect();
+                    let id = format!("scenario:base:{norm_file}:{line_no}:{}", unit.seq);
+                    let resolved = resolve_scenario_span(hook, &decoded, &id);
+                    let Some(resolved) = resolved else {
+                        continue;
+                    };
+                    // Sanitize CR/LF so `rewrite_line` never fails with `RewriteError::LineBreak`.
+                    let sanitized = sanitize_scenario_single_line(&resolved);
+                    if sanitized.is_empty() {
+                        continue;
+                    }
+                    let encoded =
+                        crate::text_hook::encode_text_with(&sanitized, codec, tunnel_ref.as_ref());
+                    if encoded.is_empty() || encoded == raw {
+                        continue;
+                    }
+                    if unit.kind == yu_format::scenario::UnitKind::Text
+                        && scenario_text_has_syntax_hazard(&encoded)
+                    {
+                        continue;
+                    }
+                    encoded_edits.push((unit.seq, unit.kind, unit.name.clone(), encoded));
+                }
+            }
+            if encoded_edits.is_empty() {
+                state = probe_state;
+                out.push(line);
+                continue;
+            }
+            let replacements: Vec<yu_format::scenario::Replacement<'_>> = encoded_edits
                 .iter()
-                .map(|unit| yu_format::scenario::Replacement {
-                    seq: unit.seq,
-                    kind: unit.kind,
-                    name: &unit.name,
-                    bytes: &unit.bytes,
+                .map(|(seq, kind, name, bytes)| yu_format::scenario::Replacement {
+                    seq: *seq,
+                    kind: *kind,
+                    name: name.as_slice(),
+                    bytes: bytes.as_slice(),
                 })
                 .collect();
             match yu_format::scenario::rewrite_line(codec, &line, &mut state, &replacements) {
                 Ok(rewritten) => out.push(rewritten),
-                Err(error) => {
-                    if let Some(table) = self.translation.as_mut() {
-                        table.note_rewrite_error();
-                    }
-                    self.report(diag::recoverable(
-                        code::rt::TEXT_FILE,
-                        Boundary::Script,
-                        format!("翻译行重写失败 {file} line {line_no}: {error}(保留原行)"),
-                    ));
+                Err(_) => {
+                    state = probe_state;
                     out.push(line);
                 }
             }
         }
         out
     }
+}
+
+/// Resolves a scenario span via `TextHook`, preserving any leading inline `\VO(...)` / `\LC(...)`
+/// macro chain if the whole span does not match directly.
+fn resolve_scenario_span(
+    hook: &crate::text_hook::TextHook,
+    decoded: &str,
+    id: &str,
+) -> Option<String> {
+    if let Some(mapped) = hook.resolve_text(decoded, Some(id)) {
+        return Some(mapped);
+    }
+    let (prefix, rest) = split_leading_scenario_macros(decoded)?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mapped = hook.resolve_text(rest, None)?;
+    Some(format!("{prefix}{mapped}"))
+}
+
+/// Peels one or more leading `\NAME` / `\NAME(...)` scenario macro calls from a span.
+fn split_leading_scenario_macros(text: &str) -> Option<(&str, &str)> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let mut saw_macro = false;
+    while pos < bytes.len() {
+        let ws_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) != Some(&b'\\') {
+            pos = if saw_macro { pos } else { ws_start };
+            break;
+        }
+        let name_start = pos + 1;
+        let mut i = name_start;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+        {
+            i += 1;
+        }
+        if i == name_start {
+            break;
+        }
+        let after_name = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'(') {
+            let mut depth = 0i32;
+            let mut quote: Option<u8> = None;
+            let mut closed = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = quote {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match b {
+                    b'"' | b'\'' | b'`' => quote = Some(b),
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if !closed {
+                break;
+            }
+            pos = i;
+        } else {
+            pos = after_name;
+        }
+        saw_macro = true;
+    }
+    saw_macro.then(|| (&text[..pos], &text[pos..]))
+}
+
+/// Replaces embedded CR/LF in scenario translations so single-line DSL rewriting
+/// never fails with `RewriteError::LineBreak`.
+fn sanitize_scenario_single_line(text: &str) -> String {
+    if !text.contains(['\r', '\n']) {
+        return text.to_owned();
+    }
+    let normalized = text.replace("\r\n", " ");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        match ch {
+            '\n' => out.push(' '),
+            '\r' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Mirrors `yu_format::scenario::rewrite_line`'s syntax guard for unquoted `UnitKind::Text`.
+fn scenario_text_has_syntax_hazard(bytes: &[u8]) -> bool {
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(bytes, |at| &bytes[at..]);
+    let has_comment = bytes.windows(2).any(|pair| pair == b"//" || pair == b"/*");
+    has_comment || matches!(trimmed.first(), Some(b'#') | Some(b'\\'))
 }
 
 /// 555 `TEXT[FILE]` 的路径规范化(纯函数,便于单测;只由

@@ -155,6 +155,8 @@ pub struct DialogRequest {
     ///
     /// 原版 = CP932;GBK/Big5/UTF-8 补丁版按各域 codec 呈现输入框文本。
     pub codec: yu_format::Codec,
+    /// 可选显示层隧道表(外部 TextHook 或 `sjis_ext.bin` 扩展字还原用)。
+    pub tunnel: Option<yu_format::text::TunnelTable>,
 }
 
 impl DialogRequest {
@@ -174,17 +176,17 @@ impl DialogRequest {
     /// 内容:呈现层不因一个坏字节顶掉整条对话框(官方 MessageBox 按 ANSI
     /// 直接显示,不存在"解码失败不显示"的分支)。
     pub fn caption_display(&self) -> String {
-        decode_display(&self.caption, self.codec)
+        decode_display(&self.caption, self.codec, self.tunnel.as_ref())
     }
 
     /// `STR` 的显示文本(呈现层;同 [`Self::caption_display`])。
     pub fn text_display(&self) -> String {
-        decode_display(&self.text, self.codec)
+        decode_display(&self.text, self.codec, self.tunnel.as_ref())
     }
 
     /// `DEFSTR` 的显示文本(呈现层;同 [`Self::caption_display`])。
     pub fn default_input_display(&self) -> String {
-        decode_display(&self.default_input, self.codec)
+        decode_display(&self.default_input, self.codec, self.tunnel.as_ref())
     }
 
     /// 把宿主输入框文本编码回脚本原始字节([`Vm::answer_dialog`] 的
@@ -205,9 +207,17 @@ impl DialogRequest {
     }
 }
 
-/// 呈现层 CP932 解码:整体严格解码失败时逐字节降级(ASCII 直通,
-/// 其余 U+FFFD),**不**改内核侧原始字节。
-fn decode_display(bytes: &[u8], codec: yu_format::Codec) -> String {
+/// 呈现层文本解码:优先走隧道表 + 严格解码,失败时按 codec 宽容降级,
+/// **不**改内核侧原始字节。
+fn decode_display(
+    bytes: &[u8],
+    codec: yu_format::Codec,
+    tunnel: Option<&yu_format::text::TunnelTable>,
+) -> String {
+    if let Some(table) = tunnel {
+        let tc = yu_format::text::TextCodec::with_tunnel(codec, table);
+        return tc.decode_lossy(bytes).0.into_iter().collect();
+    }
     match codec.decode(bytes, bytes) {
         Ok(text) => text,
         // 宽松口径:坏字节 → U+FFFD,其余能解的都保留。
