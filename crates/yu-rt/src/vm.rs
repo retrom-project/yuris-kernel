@@ -4573,7 +4573,11 @@ fn looks_like_non_text_arg(text: &str) -> bool {
     if trimmed.starts_with('\u{25A0}') || trimmed.starts_with('#') {
         return true;
     }
-    if trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("es.") {
+    if trimmed
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"es."))
+    {
         return true;
     }
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(":/") {
@@ -4805,5 +4809,19 @@ mod tests {
         assert_eq!(st.frames.len(), 3);
         assert_eq!(st.other_frames.len(), 3);
         assert_eq!(st.other_frames.last().unwrap().get_arg_int(0), 0);
+    }
+
+    #[test]
+    fn looks_like_non_text_arg_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 where byte index 3 falls inside a character must never panic.
+        assert!(!looks_like_non_text_arg("1あ"));
+        assert!(!looks_like_non_text_arg("a「テスト」"));
+        assert!(!looks_like_non_text_arg("e猫忍"));
+        assert!(!looks_like_non_text_arg("「てめぇ……ふざけたこと言ってんじゃねぇぞ、兄貴！」"));
+        assert!(looks_like_non_text_arg("es.CHAR.NAME"));
+        assert!(looks_like_non_text_arg("ES.SEL.SET"));
+        assert!(looks_like_non_text_arg("  Es.foo  "));
+        assert!(looks_like_non_text_arg("#000000"));
+        assert!(looks_like_non_text_arg("bg/cg01.png"));
     }
 }
