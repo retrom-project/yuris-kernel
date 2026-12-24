@@ -145,11 +145,22 @@ impl Vm {
             return Err(windows_error(cmd, "至少需要 # 标签窗口").into());
         }
         let hook_active = self.has_active_text_hook();
-        let (label, label_name) = if hook_active {
+        let font_priority = self.text_hook_font_priority();
+        let (mut label, label_name) = if hook_active || font_priority {
             let (target, name) = self.label_from_window_with_name(st, cmd, 0)?;
             (target, Some(name))
         } else {
             (self.label_from_window(st, cmd, 0)?, None)
+        };
+        let shift_pstr3_to_pstr2 = if let Some(name) = label_name.as_deref() {
+            if let Some((ttf_target, shift)) = self.redirect_font_cg_gosub(name) {
+                label = ttf_target;
+                shift
+            } else {
+                false
+            }
+        } else {
+            false
         };
         let mut frame = self
             .other
@@ -240,6 +251,14 @@ impl Vm {
                 }
             }
             frame.arg_flags_mask |= bit;
+        }
+        if shift_pstr3_to_pstr2
+            && (frame.arg_str_mask & (1u16 << 2)) != 0
+            && frame.args_str[1].as_deref().is_none_or(|b| b.is_empty())
+        {
+            frame.args_str[1] = frame.args_str[2].take();
+            frame.arg_str_mask |= 1u16 << 1;
+            frame.arg_flags_mask |= 1u16 << 1;
         }
         if sp_trace() {
             let name = cmd

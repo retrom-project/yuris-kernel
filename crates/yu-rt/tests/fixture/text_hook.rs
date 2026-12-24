@@ -576,3 +576,172 @@ fn cgact_text_translates_multichar_ui_and_skips_single_char_draws() {
         .collect();
     assert_eq!(setstrs, vec!["あ", "保存存档"]);
 }
+
+#[test]
+fn font_priority_redirects_eris_bitmap_font_cg_gosub_to_paired_ttf_routine() {
+    let build_project = |ysc_version: u32, with_ttf_labels: bool| {
+        let mut b = ProjectBuilder::new();
+        b.ysc_version = ysc_version;
+        let sys = b.sysvars.len() as u16;
+        // sys: @path_taken (1 = CG bitmap, 2 = TTF), sys+1: $drawn_bt, sys+2: $drawn_font
+        b.vars = vec![
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: sys,
+                value_type: 1,
+                dims: vec![],
+                init: Init::Int(0),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: sys + 1,
+                value_type: 3,
+                dims: vec![],
+                init: Init::Str(b""),
+            },
+            VarSpec {
+                kind: 1,
+                group: 0,
+                script_id: 0,
+                var_id: sys + 2,
+                value_type: 3,
+                dims: vec![],
+                init: Init::Str(b""),
+            },
+        ];
+        let probe_src = {
+            let mut p = ProjectBuilder::new();
+            p.sysvars = b.sysvars.clone();
+            p.build()
+        };
+        let tables = yu_rt::TableSet::load(&probe_src, yu_rt::tables::DEFAULT_SCRIPT_KEY).unwrap();
+        let pstr = tables.boot.sysvars.id("_PSTR").expect("_PSTR in ABI");
+        let read_pstr = |idx: i8| ex::cat(&[ex::r#ref(0x24, pstr), ex::i8_(idx), ex::aload()]);
+
+        let mut labels = vec![
+            ("SYSTEM_START", 0, 0, 0),
+            ("es.BT.FONT.CG.DRAW.SET", 3, 0, 0),
+            ("es.FONT.CG.DRAW.SET", 6, 0, 0),
+        ];
+        if with_ttf_labels {
+            labels.push(("es.BT.FONT.DRAW.SET", 9, 0, 0));
+            labels.push(("es.FONT.DRAW.SET", 12, 0, 0));
+        }
+        b.labels = labels;
+        b.entry(0, 0);
+        b.scripts = vec![vec![
+            // 0: GOSUB es.BT.FONT.CG.DRAW.SET("ES.MESW.TX", 0, "A")
+            GroupSpec::new(OP_GOSUB)
+                .window(0, ex::s("es.BT.FONT.CG.DRAW.SET"))
+                .window(33, ex::s("ES.MESW.TX"))
+                .window(2, ex::i8_(0))
+                .window(35, ex::s("A")),
+            // 1: GOSUB es.FONT.CG.DRAW.SET("SMTX", "", "B")
+            GroupSpec::new(OP_GOSUB)
+                .window(0, ex::s("es.FONT.CG.DRAW.SET"))
+                .window(33, ex::s("SMTX"))
+                .window(34, ex::s(""))
+                .window(35, ex::s("B")),
+            // 2: END
+            GroupSpec::new(OP_END),
+            // 3..=5: es.BT.FONT.CG.DRAW.SET -> sets @path_taken=1, $drawn_bt="CG:"
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, sys))
+                .window(1, ex::i8_(1)),
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x24, sys + 1))
+                .window(1, ex::s("CG")),
+            GroupSpec::new(OP_RETURN),
+            // 6..=8: es.FONT.CG.DRAW.SET -> sets $drawn_font="CG"
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, sys))
+                .window(1, ex::i8_(1)),
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x24, sys + 2))
+                .window(1, ex::s("CG")),
+            GroupSpec::new(OP_RETURN),
+            // 9..=11: es.BT.FONT.DRAW.SET -> sets @path_taken=2, $drawn_bt=_PSTR[3]
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, sys))
+                .window(1, ex::i8_(2)),
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x24, sys + 1))
+                .window(1, read_pstr(3)),
+            GroupSpec::new(OP_RETURN),
+            // 12..=14: es.FONT.DRAW.SET -> sets @path_taken=2, $drawn_font=_PSTR[2]
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x40, sys))
+                .window(1, ex::i8_(2)),
+            GroupSpec::new(OP_LET)
+                .window(0, ex::r#ref(0x24, sys + 2))
+                .window(1, read_pstr(2)),
+            GroupSpec::new(OP_RETURN),
+        ]];
+        (b, sys)
+    };
+
+    // 1. Both legacy (495) and v555 redirect CG bitmap font draws to TTF when font_priority=true.
+    for ver in [495u32, 555u32] {
+        let (b, sys) = build_project(ver, true);
+        let hook = TextHook::parse(&TextHook::encode(true, &[], &[], &[])).expect("valid hook");
+        let (mut vm, _display) = boot_with_hook(b, &[], hook);
+        if ver == 555 {
+            vm.install_other_runtime();
+        }
+        let report = vm.tick_at(0, &no_input());
+        assert!(report.errors.is_empty(), "ver={ver}: {:?}", report.errors);
+        assert_eq!(
+            vm.store().read_int(VarRef::new(VarSpace::At, sys), &[]),
+            Ok(Some(2)),
+            "ver={ver}: expected TTF routine"
+        );
+        assert_eq!(
+            vm.store()
+                .read_str(VarRef::new(VarSpace::Dollar, sys + 1), &[])
+                .unwrap(),
+            Some(b"A".as_slice()),
+            "ver={ver}: es.BT.FONT.DRAW.SET receives PSTR3 untouched"
+        );
+        assert_eq!(
+            vm.store()
+                .read_str(VarRef::new(VarSpace::Dollar, sys + 2), &[])
+                .unwrap(),
+            Some(b"B".as_slice()),
+            "ver={ver}: es.FONT.DRAW.SET receives PSTR3 shifted to PSTR2"
+        );
+    }
+
+    // 2. When font_priority=false, bitmap CG font draws stay untouched.
+    let (b, sys) = build_project(555, true);
+    let hook = TextHook::parse(&TextHook::encode(false, &[], &[], &[])).expect("valid hook");
+    let (mut vm, _display) = boot_with_hook(b, &[], hook);
+    vm.install_other_runtime();
+    let report = vm.tick_at(0, &no_input());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        vm.store().read_int(VarRef::new(VarSpace::At, sys), &[]),
+        Ok(Some(1))
+    );
+    assert_eq!(
+        vm.store()
+            .read_str(VarRef::new(VarSpace::Dollar, sys + 1), &[])
+            .unwrap(),
+        Some(b"CG".as_slice())
+    );
+
+    // 3. When paired TTF labels are absent, falls back cleanly to original label.
+    let (b, sys) = build_project(555, false);
+    let hook = TextHook::parse(&TextHook::encode(true, &[], &[], &[])).expect("valid hook");
+    let (mut vm, _display) = boot_with_hook(b, &[], hook);
+    vm.install_other_runtime();
+    let report = vm.tick_at(0, &no_input());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(
+        vm.store().read_int(VarRef::new(VarSpace::At, sys), &[]),
+        Ok(Some(1))
+    );
+}

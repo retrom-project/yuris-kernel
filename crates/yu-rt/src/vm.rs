@@ -1891,6 +1891,45 @@ impl Vm {
             .is_some_and(crate::text_hook::TextHook::has_text_rules)
     }
 
+    #[inline]
+    pub(crate) fn text_hook_font_priority(&self) -> bool {
+        self.text_hook
+            .as_ref()
+            .is_some_and(crate::text_hook::TextHook::font_priority)
+    }
+
+    /// Redirects ERIS pre-rendered bitmap CG font `GOSUB` calls (`es.BT.FONT.CG.DRAW.SET` /
+    /// `es.FONT.CG.DRAW.SET`) to their paired TTF draw routines (`es.BT.FONT.DRAW.SET` /
+    /// `es.FONT.DRAW.SET`) when external `RTXTTHK1` `font_priority` is active and the
+    /// paired TTF label exists in the game's label table.
+    ///
+    /// Returns `Some((ttf_target, shift_pstr3_to_pstr2))`:
+    /// - `es.BT.FONT.CG.DRAW.SET(PSTR1, PINT2, PSTR3)` -> `es.BT.FONT.DRAW.SET(PSTR1, PINT2, PSTR3)` (`false`)
+    /// - `es.FONT.CG.DRAW.SET(PSTR1, PSTR2="", PSTR3)` -> `es.FONT.DRAW.SET(PSTR1, PSTR2)` (`true`)
+    ///
+    /// Pre-rendered Japanese `cgsysf` bitmap sheets lack Simplified Chinese glyphs carried by
+    /// `TunnelTable`; redirecting to ERIS's built-in TTF routine renders all characters uniformly
+    /// through the locked host CJK font.
+    pub(crate) fn redirect_font_cg_gosub(&self, label_name: &[u8]) -> Option<(LabelTarget, bool)> {
+        if !self.text_hook_font_priority() {
+            return None;
+        }
+        let trimmed = label_name.trim_ascii();
+        if trimmed.eq_ignore_ascii_case(b"es.BT.FONT.CG.DRAW.SET") {
+            let target = self
+                .find_label_target(b"es.BT.FONT.DRAW.SET")
+                .or_else(|| self.find_label_target(b"ES.BT.FONT.DRAW.SET"))?;
+            return Some((target, false));
+        }
+        if trimmed.eq_ignore_ascii_case(b"es.FONT.CG.DRAW.SET") {
+            let target = self
+                .find_label_target(b"es.FONT.DRAW.SET")
+                .or_else(|| self.find_label_target(b"ES.FONT.DRAW.SET"))?;
+            return Some((target, true));
+        }
+        None
+    }
+
     /// Decodes `bytes` via `self.display`, resolves through `text_hook.resolve_text`,
     /// and re-encodes via `self.display` when matched.
     pub(crate) fn translate_hook_text_bytes(&self, bytes: Vec<u8>) -> Vec<u8> {
@@ -4558,6 +4597,7 @@ fn classify_gosub_label(upper: &str) -> GosubHookMode {
         || upper.starts_with("ES.VO.")
         || upper.starts_with("ES.BG.")
         || upper.starts_with("ES.FONT.")
+        || upper.starts_with("ES.BT.FONT.")
         || upper.starts_with("ES.CHAR.NAME.MARK.")
     {
         return GosubHookMode::Denied;

@@ -18,11 +18,22 @@ impl Vm {
             return Err(windows_error(cmd, "至少需要 # 标签窗口").into());
         }
         let hook_active = self.has_active_text_hook();
-        let (label, label_name) = if hook_active {
+        let font_priority = self.text_hook_font_priority();
+        let (mut label, label_name) = if hook_active || font_priority {
             let (target, name) = self.label_from_window_with_name(st, cmd, 0)?;
             (target, Some(name))
         } else {
             (self.label_from_window(st, cmd, 0)?, None)
+        };
+        let shift_pstr3_to_pstr2 = if let Some(name) = label_name.as_deref() {
+            if let Some((ttf_target, shift)) = self.redirect_font_cg_gosub(name) {
+                label = ttf_target;
+                shift
+            } else {
+                false
+            }
+        } else {
+            false
         };
         // 参数:窗口 kind ≥ 1 对应 PINT/PFLT/PSTRn(名字来自工程 ysc)。
         let mut frame = GosubFrame::new(st.script_id, st.pc, st.base_a);
@@ -58,6 +69,18 @@ impl Vm {
             let slots = frame.slots_mut();
             slots.args[idx] = Some(ty.coerce(value));
             slots.arg_flags[idx] = true;
+        }
+        if shift_pstr3_to_pstr2 {
+            let slots = frame.slots_mut();
+            let slot1_empty = match &slots.args[1] {
+                None => true,
+                Some(Value::Str(b)) => b.is_empty(),
+                _ => false,
+            };
+            if slot1_empty && matches!(slots.args[2], Some(Value::Str(_))) {
+                slots.args[1] = slots.args[2].take();
+                slots.arg_flags[1] = true;
+            }
         }
         // `YU_SP_TRACE=1`:定点记录 0.500 精灵动画宏的入口参数。
         // 只覆盖 `SP.SETADD.SET`/`SP.GO.SET`/`SP.SET.SET` 三个调用点,
