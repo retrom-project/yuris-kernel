@@ -149,7 +149,16 @@ impl Rasterizer {
                         resolved.face.index()
                     )));
             }
-            let metrics = font.glyph_metrics(&[]).scale(sy);
+            let wght_tag = swash::Tag::from_be_bytes(*b"wght");
+            let pin_regular_wght = font
+                .variations()
+                .find_by_tag(wght_tag)
+                .is_some_and(|axis| axis.default_value() < 400.0 && axis.max_value() >= 400.0);
+            let mut var_coords: Vec<swash::NormalizedCoord> = Vec::new();
+            if pin_regular_wght {
+                var_coords.extend(font.variations().normalized_coords([(wght_tag, 400.0)]));
+            }
+            let metrics = font.glyph_metrics(&var_coords).scale(sy);
             let advance_f = metrics.advance_width(gid) * x_scale;
             let t1c = t0.elapsed();
             // GDI/Wine faux bold:advance 额外 +1px(26.6 定点 = 256)。
@@ -179,7 +188,11 @@ impl Rasterizer {
             // ScaleContext 按字体字节地址+face 序号维护内部准备缓存:
             // 同一 face 的第二次 builder 命中缓存,构建退化为微秒级。
             let t2 = t0.elapsed();
-            let mut scaler = self.ctx.builder(font).size(sy).hint(false).build();
+            let mut builder = self.ctx.builder(font).size(sy).hint(false);
+            if !var_coords.is_empty() {
+                builder = builder.normalized_coords(&var_coords);
+            }
+            let mut scaler = builder.build();
             let t3 = t0.elapsed();
             let image = render.render(&mut scaler, gid);
             let t4 = t0.elapsed();
