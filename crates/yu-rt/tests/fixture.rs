@@ -16,5 +16,6 @@ mod fixture {
     mod product;
     mod system;
     mod text;
+    mod text_hook;
     mod variables;
 }

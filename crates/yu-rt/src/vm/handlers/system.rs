@@ -471,6 +471,11 @@ impl Vm {
                         )
                         .into());
                     };
+                    let bytes = if matches!(pname, "CAPTION" | "STR") {
+                        self.translate_hook_text_bytes(bytes)
+                    } else {
+                        bytes
+                    };
                     event_args.push(ArgValue::new(w.rec.kind, Value::Str(bytes.clone())));
                     match pname {
                         "CAPTION" => caption = bytes,
@@ -635,6 +640,7 @@ impl Vm {
             letstr_target,
             ignored_params,
             codec,
+            tunnel: self.display.tunnel.clone(),
         });
         Ok(StepOutcome::Yield)
     }

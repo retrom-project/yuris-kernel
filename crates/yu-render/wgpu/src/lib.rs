@@ -543,6 +543,18 @@ impl WgpuRenderer {
         self.text.force_font()
     }
 
+    /// 当前宿主默认字体 family(`None` = 脚本语义)。
+    #[must_use]
+    pub fn default_font(&self) -> Option<&str> {
+        self.text.default_font()
+    }
+
+    /// 当前是否启用简中覆盖率门禁(`font_priority`)。
+    #[must_use]
+    pub fn require_sc_coverage(&self) -> bool {
+        self.text.require_sc_coverage()
+    }
+
     /// 强制所有 `FONT` 请求使用指定 family(`None` = 恢复脚本语义)。
     pub fn set_force_font(&mut self, family: Option<String>) {
         self.text.set_force_font(family);

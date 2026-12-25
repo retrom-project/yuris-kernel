@@ -749,9 +749,15 @@ impl Vm {
                 // 求值结果(槽号 = 工程 ysc 表的参数序号)。`record_events`
                 // 只控制通用 Command 事件,不影响域事件。
                 // 事件记录开启时复用顶部已求值的同一份 args(#38)。
-                let args = domain_args
+                let mut args = domain_args
                     .take()
                     .unwrap_or_else(|| self.eval_arg_windows(st, cmd));
+                if domain == Domain::Graphics
+                    && cmd.name == "CGACT"
+                    && self.has_active_text_hook()
+                {
+                    self.apply_text_hook_to_cgact(cmd, &mut args);
+                }
                 self.emit_domain_borrowed(domain, &cmd.name, args);
                 // Graphics/Window 已由同步宿主消费时不再挂号;声音域同理。
                 // 菜单域:MENU/MENUEND 由 gfx 的菜单层状态机消费

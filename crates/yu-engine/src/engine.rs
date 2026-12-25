@@ -401,6 +401,8 @@ pub struct EngineOptions {
     /// `GOSUB` 参数坐标替换;文件外文本保持原样。译文按当前补丁显示
     /// codec 编码,CP932 工程自动分配 SJIS 隧道码。
     pub translate: Option<std::path::PathBuf>,
+    /// Retrom 外部 `RTXTTHK1` 运行时文本翻译字典(`None` = 零行为变化)。
+    pub text_hook: Option<yu_rt::TextHook>,
     /// 全屏影片解码后端(跨平台设置,见
     /// [`yu_rt::event::MovieBackend`])。默认 `Auto`:有宿主注入的外置
     /// 后端就优先用,`open` 失败回退内置 pl_mpeg;`Builtin` 只用内置;
@@ -454,6 +456,7 @@ impl Default for EngineOptions {
             with_icon: false,
             patch: crate::patch::PatchSelection::default(),
             translate: None,
+            text_hook: None,
             movie_backend: yu_rt::event::MovieBackend::Auto,
             movie_external_factory: None,
             compat: CompatMode::Auto,
@@ -835,6 +838,22 @@ impl Renderer {
         }
     }
 
+    fn default_font(&self) -> Option<&str> {
+        match self {
+            Renderer::Soft(renderer) => renderer.default_font(),
+            #[cfg(feature = "wgpu")]
+            Renderer::Wgpu { renderer, .. } => renderer.default_font(),
+        }
+    }
+
+    fn require_sc_coverage(&self) -> bool {
+        match self {
+            Renderer::Soft(renderer) => renderer.require_sc_coverage(),
+            #[cfg(feature = "wgpu")]
+            Renderer::Wgpu { renderer, .. } => renderer.require_sc_coverage(),
+        }
+    }
+
     fn set_force_font(&mut self, family: Option<String>) {
         match self {
             Renderer::Soft(renderer) => renderer.set_force_font(family),
@@ -855,6 +874,29 @@ impl Renderer {
                     soft.text_composer().set_default_font(family);
                 }
             }
+        }
+    }
+
+    fn set_require_sc_coverage(&mut self, require: bool) {
+        match self {
+            Renderer::Soft(renderer) => renderer.text_composer().set_require_sc_coverage(require),
+            #[cfg(feature = "wgpu")]
+            Renderer::Wgpu {
+                renderer, check, ..
+            } => {
+                renderer.text_composer().set_require_sc_coverage(require);
+                if let Some(soft) = check.as_mut() {
+                    soft.text_composer().set_require_sc_coverage(require);
+                }
+            }
+        }
+    }
+
+    fn resolve_font_family(&mut self, name: Option<&[u8]>) -> Option<String> {
+        match self {
+            Renderer::Soft(renderer) => renderer.text_composer().resolve_font_family(name),
+            #[cfg(feature = "wgpu")]
+            Renderer::Wgpu { renderer, .. } => renderer.text_composer().resolve_font_family(name),
         }
     }
 
@@ -1083,7 +1125,7 @@ impl Engine {
         let boot_started = Instant::now();
         // 翻译模式默认打开系统字体缺字回退:CP932 隧道码解出的汉字不一定
         // 在游戏原字体里,没有回退会画成空白。未翻译模式保持既有调参。
-        if opts.translate.is_some() {
+        if opts.translate.is_some() || opts.text_hook.is_some() {
             opts.tuning.font_fallback = true;
         }
         // 兼容模式在 boot 前落到工程数据源:`Auto` 先严格启动,失败再按
@@ -1141,6 +1183,11 @@ impl Engine {
             display,
             patch_font,
         } = boot_bundle;
+        // 外部 TextHook 启用 CJK 字体优先权时,若宿主已注入字体字节且未被
+        // 显式硬锁,把未指定字体提升为宿主默认 `HostFont(0)` 并开启简中覆盖率
+        // 门禁:游戏自带全简中 TTF/OTF 保留为主字体(宿主字体留在回退链),
+        // 非简中/残缺子集字体则路由到宿主 CJK 字体。
+        let sc_font_priority = apply_text_hook_font_priority(&mut opts);
         // 补丁字体必须在渲染器创建/任何文字绘制前落入字体选择:补丁正文是
         // CP932 载体字,只有随包字体能映射到目标字形。FONTCHANGER 同型 =
         // 强制全部 FONT 请求,不能只设默认(脚本点名字体/`FONT NO` 会绕过)。
@@ -1223,11 +1270,23 @@ impl Engine {
         if display.tunnel.is_some() {
             renderer.set_text_tunnel(display.tunnel.clone());
         }
-        // 宿主附加字体字节(跨平台注入口):必须在任何字体枚举/文本解析前
-        // 注入 —— 无系统字体的目标(浏览器)只有这一条来源;Android 用它
-        // 补游戏指定 family。空 = 走平台默认枚举,行为与旧版一致。
-        if !opts.font_bytes.is_empty() {
-            renderer.add_font_bytes(&opts.font_bytes);
+        // 宿主附加字体字节(跨平台注入口) + 游戏自带 `fonts/` 目录下的可扩展字体:
+        // 必须在任何字体枚举/文本解析前一次性注入。`opts.font_bytes` 保持在前面,
+        // 不改变 `FontChoice::HostFont(index)` 的索引位置;硬锁(`font_lock`)时不额外
+        // 读可选游戏 `fonts/`。
+        let mut all_font_bytes = opts.font_bytes.clone();
+        if !opts.font_lock {
+            for bytes in project.load_bundled_fonts() {
+                if !all_font_bytes
+                    .iter()
+                    .any(|existing| existing.len() == bytes.len() && existing == &bytes)
+                {
+                    all_font_bytes.push(bytes);
+                }
+            }
+        }
+        if !all_font_bytes.is_empty() {
+            renderer.add_font_bytes(&all_font_bytes);
         }
         let text_warm_ms = if opts.warm_text {
             let started = Instant::now();
@@ -1287,6 +1346,14 @@ impl Engine {
                 }
             }
         }
+        if !opts.font_lock && sc_font_priority {
+            renderer.set_require_sc_coverage(true);
+            log::info!(
+                target: "yu-font",
+                "[font] SC font priority enabled: script/game fonts passing 24-char SC probe \
+                 stay primary (host CJK font in fallback); non-SC/subsetted fonts route to host default"
+            );
+        }
         // 字体清单注入(手册无页;引擎语义 = EnumFontFamiliesExA 枚举,
         // 2026-10-24 政策按宿主能力实现并标注)。全量目录让游戏自带
         // 「設定→フォント」可切换;`FONTINFO[NAME]` 在脚本请求引擎默认名时
@@ -1319,6 +1386,8 @@ impl Engine {
                 families.len(),
                 if opts.font_lock {
                     "font lock: in-game selection ignored"
+                } else if sc_font_priority {
+                    "SC font priority: SC-capable fonts preserved, non-SC routed to host default"
                 } else {
                     "in-game selector enabled"
                 }
@@ -1430,6 +1499,24 @@ impl Engine {
     #[must_use]
     pub fn forced_font(&self) -> Option<&str> {
         self.renderer.force_font()
+    }
+
+    /// 当前宿主默认字体 family(`None` = 脚本语义)。
+    #[must_use]
+    pub fn default_font(&self) -> Option<&str> {
+        self.renderer.default_font()
+    }
+
+    /// 当前是否启用简中覆盖率门禁(`text_hook.font_priority()` 且未被硬锁)。
+    #[must_use]
+    pub fn require_sc_coverage(&self) -> bool {
+        self.renderer.require_sc_coverage()
+    }
+
+    /// 查询脚本 `FONT[NAME=...]`(或 `None` = 默认字体)最终解析到的主 family 名
+    /// (诊断/测试用)。
+    pub fn resolved_font_family(&mut self, name: Option<&[u8]>) -> Option<String> {
+        self.renderer.resolve_font_family(name)
     }
 
     /// 运行期切换强制字体(`None` = 恢复脚本语义)。下一次文本绘制生效。
@@ -3509,12 +3596,14 @@ impl Engine {
             save_host,
             viewport,
             capture_bridge,
+            display,
             ..
         } = boot(&self.project, &restart_opts)?;
         self.boot_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.vm = Some(vm);
         self.state = Some(state);
         self.sound = sound;
+        self.renderer.set_text_tunnel(display.tunnel);
         self.movie_audio_file = None;
         self.movie_audio_buf.clear();
         self.movie_audio_samples = 0;
@@ -3774,6 +3863,32 @@ impl SoundLoader for VfsSoundLoader {
     }
 }
 
+/// 外部 `RTXTTHK1` 文本钩子启用 `font_priority` 时的字体策略装配:
+///
+/// - 当 `opts.font == FontChoice::Script` 且宿主已注入字体字节时,将其提升为
+///   `FontChoice::HostFont(0)`,但**不**无条件设置 `opts.font_lock = true`:
+///   这样既不抢占后续 `apply_patch_font`(载体补丁字体),也允许 `TextComposer`
+///   对脚本请求的 `FONT[NAME=...]` 执行 24 字简中覆盖率探测(全简中游戏字体
+///   保留为主字体,日文/拉丁/残缺子集字体仍路由到 `HostFont(0)`)。
+/// - 返回是否应开启简中覆盖率门禁(`require_sc_coverage`):仅在 `font_priority`
+///   开启、已确立宿主默认字体、且未显式硬锁(`!opts.font_lock`)时为 `true`。
+fn apply_text_hook_font_priority(opts: &mut EngineOptions) -> bool {
+    let want_priority = opts
+        .text_hook
+        .as_ref()
+        .is_some_and(yu_rt::TextHook::font_priority);
+    if !want_priority {
+        return false;
+    }
+    if opts.font == FontChoice::Script {
+        if opts.font_bytes.is_empty() {
+            return false;
+        }
+        opts.font = FontChoice::HostFont(0);
+    }
+    !opts.font_lock
+}
+
 /// 把补丁自带字体落到宿主字体选择上(FONTCHANGER 同型)。
 ///
 /// 优先级:
@@ -4016,6 +4131,21 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         }
         None => None,
     };
+    // 外部 RTXTTHK1 TextHook:为显示 codec 不可直接编码的译文字符扩展低尾字节
+    // 隧道表(不碰撞标准 CP932 尾字节 >=0x40,无需全包扫描),并把扩展结果同时
+    // 交给 VM (`BootConfig::display`) 与渲染器 (`BootBundle::display`)。
+    if let Some(hook) = opts.text_hook.as_ref() {
+        let added = yu_rt::text_hook::extend_display_tunnel(&mut display, hook)
+            .map_err(|err| Failure::runtime(format!("text_hook 隧道扩展失败: {err}")))?;
+        if added > 0 {
+            log::info!(
+                target: "yu-cli::engine",
+                "text_hook: extended {} tunnel with +{added} code points (total={})",
+                display.default.as_str(),
+                display.tunnel.as_ref().map_or(0, |t| t.len())
+            );
+        }
+    }
     // 补丁字体与编码路线正交(FONTCHANGER 同型):由宿主在渲染器初始化前
     // 强制注入;profile 只带路径与证据,不在这里读 9MiB 字体。
     let patch_font = patch_profile.font.clone();
@@ -4053,6 +4183,7 @@ fn boot(project: &Project, opts: &EngineOptions) -> CliResult<BootBundle> {
         codecs: patch_profile.codecs(),
         display: display.clone(),
         translation,
+        text_hook: opts.text_hook.clone(),
         math3d_position_scale: resolve_math3d_scale(opts, project),
         ..BootConfig::default()
     };
@@ -4694,5 +4825,72 @@ mod patch_font_engine_tests {
         assert_eq!(CompatMode::Auto.checksum_policy(), ChecksumPolicy::Strict);
         assert_eq!(CompatMode::Loose.checksum_policy(), ChecksumPolicy::Loose);
         assert_eq!(CompatMode::Strict.checksum_policy(), ChecksumPolicy::Strict);
+    }
+
+    #[test]
+    fn text_hook_font_priority_enables_sc_gating_without_unconditional_font_lock() {
+        let priority_hook =
+            yu_rt::TextHook::parse(&yu_rt::TextHook::encode(true, &[], &[], &[])).unwrap();
+        let non_priority_hook =
+            yu_rt::TextHook::parse(&yu_rt::TextHook::encode(false, &[], &[], &[])).unwrap();
+
+        // font_priority=true + bundled host font bytes => promotes Script -> HostFont(0)
+        // and enables SC-coverage gating without forcing unconditional font_lock.
+        let mut opts = EngineOptions {
+            font_bytes: vec![vec![0u8; 4]],
+            font: FontChoice::Script,
+            font_lock: false,
+            text_hook: Some(priority_hook.clone()),
+            ..EngineOptions::default()
+        };
+        assert!(apply_text_hook_font_priority(&mut opts));
+        assert_eq!(opts.font, FontChoice::HostFont(0));
+        assert!(!opts.font_lock);
+
+        // font_priority=true + HostFont(0) already selected => enables SC-coverage gating.
+        let mut opts = EngineOptions {
+            font_bytes: vec![vec![0u8; 4]],
+            font: FontChoice::HostFont(0),
+            font_lock: false,
+            text_hook: Some(priority_hook.clone()),
+            ..EngineOptions::default()
+        };
+        assert!(apply_text_hook_font_priority(&mut opts));
+        assert_eq!(opts.font, FontChoice::HostFont(0));
+        assert!(!opts.font_lock);
+
+        // font_priority=true + explicit --font-lock => preserves hard lock, disables SC gating.
+        let mut opts = EngineOptions {
+            font_bytes: vec![vec![0u8; 4]],
+            font: FontChoice::HostFont(0),
+            font_lock: true,
+            text_hook: Some(priority_hook.clone()),
+            ..EngineOptions::default()
+        };
+        assert!(!apply_text_hook_font_priority(&mut opts));
+        assert!(opts.font_lock);
+
+        // font_priority=true without host font bytes => leaves Script unlocked and gating off.
+        let mut opts = EngineOptions {
+            font_bytes: Vec::new(),
+            font: FontChoice::Script,
+            font_lock: false,
+            text_hook: Some(priority_hook),
+            ..EngineOptions::default()
+        };
+        assert!(!apply_text_hook_font_priority(&mut opts));
+        assert_eq!(opts.font, FontChoice::Script);
+        assert!(!opts.font_lock);
+
+        // font_priority=false with host font bytes => leaves gating off and unlocked.
+        let mut opts = EngineOptions {
+            font_bytes: vec![vec![0u8; 4]],
+            font: FontChoice::HostFont(0),
+            font_lock: false,
+            text_hook: Some(non_priority_hook),
+            ..EngineOptions::default()
+        };
+        assert!(!apply_text_hook_font_priority(&mut opts));
+        assert!(!opts.font_lock);
     }
 }

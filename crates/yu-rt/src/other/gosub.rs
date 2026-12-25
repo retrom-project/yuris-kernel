@@ -144,7 +144,24 @@ impl Vm {
         if cmd.windows.is_empty() {
             return Err(windows_error(cmd, "至少需要 # 标签窗口").into());
         }
-        let label = self.label_from_window(st, cmd, 0)?;
+        let hook_active = self.has_active_text_hook();
+        let font_priority = self.text_hook_font_priority();
+        let (mut label, label_name) = if hook_active || font_priority {
+            let (target, name) = self.label_from_window_with_name(st, cmd, 0)?;
+            (target, Some(name))
+        } else {
+            (self.label_from_window(st, cmd, 0)?, None)
+        };
+        let shift_pstr3_to_pstr2 = if let Some(name) = label_name.as_deref() {
+            if let Some((ttf_target, shift)) = self.redirect_font_cg_gosub(name) {
+                label = ttf_target;
+                shift
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let mut frame = self
             .other
             .as_mut()
@@ -166,7 +183,10 @@ impl Vm {
                     .as_ref()
                     .is_some_and(|p| !p.indices.is_empty());
             let bit = 1u16 << idx;
-            if matches!(ty, ParamTy::Int | ParamTy::Raw) && !ref_slot && self.translation.is_none()
+            if matches!(ty, ParamTy::Int | ParamTy::Raw)
+                && !ref_slot
+                && self.translation.is_none()
+                && !hook_active
             {
                 let v = match self.eval_window_raw(st, w)? {
                     Ok(i) => i,
@@ -193,9 +213,23 @@ impl Vm {
                 ty.coerce(self.eval_window(st, w)?)
             };
             // 运行时翻译:555 分支同样按调用点 + 求值顺序替换字符串。
-            let value = match self.translation.as_mut() {
-                Some(table) => table.translate_call_arg(st.script_id, cmd.pc, arg_ord, value),
-                None => value,
+            let (value, table_hit) = match self.translation.as_mut() {
+                Some(table) => {
+                    let prev_hits = table.stats().call_hits;
+                    let mapped = table.translate_call_arg(st.script_id, cmd.pc, arg_ord, value);
+                    let hit = table.stats().call_hits > prev_hits;
+                    (mapped, hit)
+                }
+                None => (value, false),
+            };
+            let value = if !table_hit {
+                if let Some(name) = label_name.as_deref() {
+                    self.translate_gosub_arg_with_hook(name, ty, value)
+                } else {
+                    value
+                }
+            } else {
+                value
             };
             arg_ord += 1;
             match ty {
@@ -217,6 +251,14 @@ impl Vm {
                 }
             }
             frame.arg_flags_mask |= bit;
+        }
+        if shift_pstr3_to_pstr2
+            && (frame.arg_str_mask & (1u16 << 2)) != 0
+            && frame.args_str[1].as_deref().is_none_or(|b| b.is_empty())
+        {
+            frame.args_str[1] = frame.args_str[2].take();
+            frame.arg_str_mask |= 1u16 << 1;
+            frame.arg_flags_mask |= 1u16 << 1;
         }
         if sp_trace() {
             let name = cmd

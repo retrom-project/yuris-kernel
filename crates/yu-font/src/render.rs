@@ -44,6 +44,9 @@ pub struct FontRenderer {
     /// 字形缓存键仍按主 face 记:同一 `FontSource` 内字符→face 的选择是
     /// 确定的,不会出现同键不同字形。
     fallback_memo: std::collections::HashMap<(FaceId, char), Option<FaceId>>,
+    /// 优先回退 face(例如宿主 CJK 默认字体 `HostFont(0)`):
+    /// 主字体(如游戏自带全简中字体)缺罕见字形时优先从它补字,再按目录顺序扫描。
+    preferred_fallback: Option<FaceId>,
 }
 
 impl FontRenderer {
@@ -55,6 +58,7 @@ impl FontRenderer {
             cache: GlyphCache::new(limits),
             fallback: false,
             fallback_memo: std::collections::HashMap::new(),
+            preferred_fallback: None,
         }
     }
 
@@ -80,6 +84,21 @@ impl FontRenderer {
     #[must_use]
     pub fn fallback(&self) -> bool {
         self.fallback
+    }
+
+    /// 设置优先回退 face(如宿主 CJK 默认字体 `HostFont(0)`)。
+    pub fn set_preferred_fallback(&mut self, face: Option<FaceId>) {
+        if self.preferred_fallback != face {
+            self.preferred_fallback = face;
+            self.fallback_memo.clear();
+            self.cache.clear();
+        }
+    }
+
+    /// 当前优先回退 face。
+    #[must_use]
+    pub fn preferred_fallback(&self) -> Option<FaceId> {
+        self.preferred_fallback
     }
 
     #[must_use]
@@ -182,6 +201,11 @@ impl FontRenderer {
     }
 
     fn pick_fallback_face(&self, primary: FaceId, ch: char) -> Option<FaceId> {
+        if let Some(pref) = self.preferred_fallback {
+            if pref != primary && self.source.face_has_char(pref, ch) {
+                return Some(pref);
+            }
+        }
         for origin in [FaceOrigin::Embedded, FaceOrigin::System] {
             for entry in self
                 .source
@@ -189,7 +213,7 @@ impl FontRenderer {
                 .iter()
                 .filter(|entry| entry.origin == origin)
             {
-                if entry.face == primary {
+                if entry.face == primary || Some(entry.face) == self.preferred_fallback {
                     continue;
                 }
                 if self.source.face_has_char(entry.face, ch) {

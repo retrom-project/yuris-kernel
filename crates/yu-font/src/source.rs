@@ -44,6 +44,46 @@ pub const ENGINE_DEFAULT_FAMILIES: &[&str] = &[
     "標準明朝",
 ];
 
+/// Canonical 24-character Simplified Chinese coverage probe.
+///
+/// Combines 20 high-frequency simplified characters with 4 uncommon GB2312/GBK
+/// characters (`鲷`, `邋`, `遢`, `骤`) so Japanese-only, Latin-only, and
+/// heavily subsetted Chinese fonts are reliably rejected when deciding whether
+/// a game-bundled font can safely serve as primary under `font_priority`.
+pub const SC_COVERAGE_PROBE: &[char] = &[
+    '这', '们', '说', '没', '对', '让', '还', '进',
+    '给', '过', '会', '来', '着', '里', '么', '为',
+    '种', '样', '点', '头', '鲷', '邋', '遢', '骤',
+];
+
+/// Returns `true` when the face at `index` inside `bytes` maps every character
+/// in [`SC_COVERAGE_PROBE`] to a non-`.notdef` glyph id.
+#[must_use]
+pub fn font_bytes_face_supports_sc(bytes: &[u8], index: u32) -> bool {
+    let Some(font) = swash::FontRef::from_index(bytes, index as usize) else {
+        return false;
+    };
+    let charmap = font.charmap();
+    SC_COVERAGE_PROBE.iter().all(|&ch| charmap.map(ch) != 0)
+}
+
+/// Returns `true` when at least one face in `bytes` (TTF/OTF or TTC/OTC)
+/// covers every character in [`SC_COVERAGE_PROBE`].
+#[must_use]
+pub fn font_bytes_supports_sc(bytes: &[u8]) -> bool {
+    let count = ttf_parser::fonts_in_collection(bytes).unwrap_or(1).max(1);
+    for index in 0..count {
+        let Some(font) = swash::FontRef::from_index(bytes, index as usize) else {
+            break;
+        };
+        let charmap = font.charmap();
+        if SC_COVERAGE_PROBE.iter().all(|&ch| charmap.map(ch) != 0) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Android 系统字体目录(与桌面「枚举已装字体」同能力,不是内置兜底)。
 ///
 /// `fontdb` 上游没有 android 分支,`load_system_fonts()` 在该目标上是空
@@ -167,6 +207,10 @@ pub struct FontSource {
     ///
     /// 只在该 family 首次需要判定时读字体字节;不是 weight 阈值猜测。
     bold_cache: Mutex<HashMap<FaceId, bool>>,
+    /// `FaceId → 是否覆盖全部 24 个简中探测码位 (SC_COVERAGE_PROBE)`。
+    ///
+    /// 每个 face 首次判定后缓存,避免重复解析 cmap。
+    sc_coverage_cache: Mutex<HashMap<FaceId, bool>>,
 }
 
 impl std::fmt::Debug for FontSource {
@@ -288,10 +332,17 @@ impl FontSource {
     /// Load font bytes (TrueType/OpenType/TTC). A self-contained game font is
     /// preferred over system fonts by the caller.
     pub fn from_bytes(bytes: Vec<u8>, origin: FaceOrigin) -> Result<Self, Diag> {
+        Self::from_bytes_list(&[bytes], origin)
+    }
+
+    /// Load multiple font byte buffers (TrueType/OpenType/TTC) into a single
+    /// source without enumerating host system fonts.
+    pub fn from_bytes_list(fonts: &[Vec<u8>], origin: FaceOrigin) -> Result<Self, Diag> {
         let mut db = fontdb::Database::new();
-        let before = db.len();
-        db.load_font_data(bytes);
-        if db.len() == before {
+        for bytes in fonts {
+            db.load_font_data(bytes.clone());
+        }
+        if db.is_empty() {
             return Err(Diag::fatal(code::font::BAD_FACE, Boundary::Data)
                 .with_detail("font bytes contain no sfnt/TTC face"));
         }
@@ -339,6 +390,7 @@ impl FontSource {
             default_face_id: None,
             data_cache: Mutex::new(HashMap::new()),
             bold_cache: Mutex::new(HashMap::new()),
+            sc_coverage_cache: Mutex::new(HashMap::new()),
         }
         .finish())
     }
@@ -431,6 +483,7 @@ impl FontSource {
             default_face_id: None,
             data_cache: Mutex::new(HashMap::new()),
             bold_cache: Mutex::new(HashMap::new()),
+            sc_coverage_cache: Mutex::new(HashMap::new()),
         }
         .finish())
     }
@@ -506,6 +559,7 @@ impl FontSource {
             default_face_id: None,
             data_cache: Mutex::new(HashMap::new()),
             bold_cache: Mutex::new(HashMap::new()),
+            sc_coverage_cache: Mutex::new(HashMap::new()),
         }
         .finish())
     }
@@ -888,6 +942,54 @@ impl FontSource {
         matches!(self.glyph_index(face, ch), Ok(Some(gid)) if gid != 0)
     }
 
+    /// Whether `face` covers every character in [`SC_COVERAGE_PROBE`].
+    ///
+    /// Cached per [`FaceId`] so each face's charmap is probed at most once.
+    /// For file-backed faces not yet in `data_cache`, reads the font file
+    /// transiently (matching [`Self::face_has_char`]) so rejected faces do not
+    /// stay resident in memory.
+    #[must_use]
+    pub fn face_supports_sc(&self, face: FaceId) -> bool {
+        if let Some(&hit) = self
+            .sc_coverage_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&face)
+        {
+            return hit;
+        }
+        let supported = self.probe_face_supports_sc(face);
+        self.sc_coverage_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(face, supported);
+        supported
+    }
+
+    fn probe_face_supports_sc(&self, face: FaceId) -> bool {
+        let Ok(record) = self.record(face) else {
+            return false;
+        };
+        if let Some(path) = &record.source_path {
+            if let Some(cached) = self
+                .data_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(path)
+                .cloned()
+            {
+                return font_bytes_face_supports_sc(&cached, record.index);
+            }
+            let Ok(bytes) = std::fs::read(path) else {
+                return false;
+            };
+            return font_bytes_face_supports_sc(&bytes, record.index);
+        }
+        self.db
+            .with_face_data(record.db_id, font_bytes_face_supports_sc)
+            .unwrap_or(false)
+    }
+
     /// Horizontal advance in pixels for an explicit glyph id.
     pub fn advance_px(&self, face: FaceId, gid: u16, sx: u16, sy: u16) -> Result<f32, Diag> {
         if sy == 0 {
@@ -1182,5 +1284,100 @@ mod tests {
             "expected {}, got {asc_hhea}",
             40.0 * (1160.0 / 1448.0)
         );
+    }
+
+    #[test]
+    fn face_supports_sc_caches_per_face_and_handles_out_of_range_face() {
+        let fam = "CacheTest";
+        let utf16: Vec<u8> = fam.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+        let name = {
+            let recs: Vec<(u16, u16, u16, u16, Vec<u8>)> = vec![
+                (1, 0, 0, 1, fam.as_bytes().to_vec()),
+                (1, 0, 0, 6, fam.as_bytes().to_vec()),
+                (3, 1, 0x0409, 1, utf16.clone()),
+                (3, 1, 0x0409, 6, utf16),
+            ];
+            let count = recs.len() as u16;
+            let mut n = Vec::new();
+            n.extend_from_slice(&0u16.to_be_bytes());
+            n.extend_from_slice(&count.to_be_bytes());
+            n.extend_from_slice(&(6u16 + count * 12).to_be_bytes());
+            let mut storage = Vec::new();
+            for (p, e, l, id, b) in recs {
+                let off = storage.len() as u16;
+                storage.extend_from_slice(&b);
+                n.extend_from_slice(&p.to_be_bytes());
+                n.extend_from_slice(&e.to_be_bytes());
+                n.extend_from_slice(&l.to_be_bytes());
+                n.extend_from_slice(&id.to_be_bytes());
+                n.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                n.extend_from_slice(&off.to_be_bytes());
+            }
+            n.extend_from_slice(&storage);
+            n
+        };
+        let mut tables = vec![
+            (*b"OS/2", os2),
+            (*b"head", {
+                let mut h = vec![0u8; 54];
+                h[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+                h[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+                h[18..20].copy_from_slice(&1000u16.to_be_bytes());
+                h
+            }),
+            (*b"hhea", {
+                let mut h = vec![0u8; 36];
+                h[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+                h[4..6].copy_from_slice(&880i16.to_be_bytes());
+                h[6..8].copy_from_slice(&(-120i16).to_be_bytes());
+                h[34..36].copy_from_slice(&1u16.to_be_bytes());
+                h
+            }),
+            (*b"maxp", {
+                let mut m = vec![0u8; 6];
+                m[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+                m[4..6].copy_from_slice(&1u16.to_be_bytes());
+                m
+            }),
+            (*b"hmtx", vec![0u8; 4]),
+            (*b"name", name),
+            (*b"post", {
+                let mut p = vec![0u8; 32];
+                p[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+                p
+            }),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        let n = tables.len() as u16;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        bytes.extend_from_slice(&n.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 6]);
+        let mut off = 12usize + tables.len() * 16;
+        for (tag, data) in &tables {
+            bytes.extend_from_slice(tag);
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.extend_from_slice(&(off as u32).to_be_bytes());
+            bytes.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            off += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            bytes.extend_from_slice(data);
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+        }
+        let source = FontSource::from_bytes(bytes, FaceOrigin::Embedded).expect("minimal sfnt");
+        let face = source.find_family("CacheTest").expect("face");
+        assert!(source.sc_coverage_cache.lock().unwrap().is_empty());
+        assert!(!source.face_supports_sc(face));
+        assert_eq!(source.sc_coverage_cache.lock().unwrap().get(&face), Some(&false));
+        assert!(!source.face_supports_sc(face));
+        // Out-of-range face returns false without panicking.
+        assert!(!source.face_supports_sc(FaceId::synthetic_for_tests(999)));
     }
 }
