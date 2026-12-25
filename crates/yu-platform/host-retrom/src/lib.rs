@@ -991,7 +991,7 @@ fn configure_host_fonts(
     opts: &mut EngineOptions,
     overlay_font_bytes: Option<Vec<u8>>,
     font_bytes: &[u8],
-    text_hook: Option<&yu_rt::TextHook>,
+    _text_hook: Option<&yu_rt::TextHook>,
 ) {
     if let Some(overlay_font) = overlay_font_bytes {
         opts.font_bytes.push(overlay_font);
@@ -1003,9 +1003,10 @@ fn configure_host_fonts(
     } else if !font_bytes.is_empty() {
         opts.font_bytes = vec![font_bytes.to_vec()];
         opts.font = FontChoice::HostFont(0);
-        if text_hook.is_some_and(yu_rt::TextHook::font_priority) {
-            opts.font_lock = true;
-        }
+        // Leave `font_lock = false` even under `text_hook.font_priority()`:
+        // `Engine::new` enables SC-coverage-gated priority so full-SC game-bundled
+        // TTF/OTF fonts are preserved as primary while non-SC/subsetted fonts
+        // route to `HostFont(0)`.
     }
 }
 
@@ -1727,11 +1728,12 @@ mod tests {
         let non_priority_hook =
             yu_rt::TextHook::parse(&yu_rt::TextHook::encode(false, &[], &[], &[])).unwrap();
 
-        // font_priority=true, no overlay font, bundled CJK font present => font_lock = true.
+        // font_priority=true, no overlay font, bundled CJK font present =>
+        // HostFont(0) selected with font_lock=false so Engine::new applies SC-coverage gating.
         let mut opts = EngineOptions::default();
         configure_host_fonts(&mut opts, None, b"cjk-font", Some(&priority_hook));
         assert_eq!(opts.font, FontChoice::HostFont(0));
-        assert!(opts.font_lock);
+        assert!(!opts.font_lock);
         assert_eq!(opts.font_bytes, vec![b"cjk-font".to_vec()]);
 
         // font_priority=false, no overlay font => font_lock stays false.
@@ -1751,7 +1753,7 @@ mod tests {
         assert!(!opts.font_lock);
         assert!(opts.font_bytes.is_empty());
 
-        // Overlay font active => overlay font stays primary at HostFont(0) and locked.
+        // Overlay font active => overlay font stays primary at HostFont(0) and hard-locked.
         let mut opts = EngineOptions::default();
         configure_host_fonts(
             &mut opts,

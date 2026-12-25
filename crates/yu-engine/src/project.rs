@@ -1029,6 +1029,147 @@ impl Project {
         std::fs::read(path).ok()
     }
 
+    /// Load game-bundled scalable fonts from `fonts/` (and `data/fonts/`),
+    /// supporting both local and remote projects.
+    ///
+    /// Only direct `.ttf`/`.otf`/`.ttc`/`.otc` files within `1..=64 MiB` are
+    /// read; inactive `.retrom/` directories are strictly excluded on remote
+    /// projects. Active overlays precede base game fonts so overlay fonts win
+    /// family-name ties deterministically.
+    pub fn load_bundled_fonts(&self) -> Vec<Vec<u8>> {
+        const MAX_BUNDLED_FONT_BYTES: u64 = 64 * 1024 * 1024;
+        fn is_font_name(name: &str) -> bool {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".ttf")
+                || lower.ends_with(".otf")
+                || lower.ends_with(".ttc")
+                || lower.ends_with(".otc")
+        }
+        fn is_direct_font_under(rel: &str, dir_prefix: &str) -> bool {
+            let Some(rest) = strip_prefix_ascii_ci(rel, dir_prefix) else {
+                return false;
+            };
+            !rest.is_empty() && !rest.contains('/') && is_font_name(rest)
+        }
+
+        if let Some(remote) = &self.remote {
+            let mut ordered: Vec<(String, u64)> = Vec::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            // Active overlays highest priority first (reverse order), then base project fonts.
+            for layer in remote.overlays.iter().rev() {
+                let mut layer_fonts: Vec<(String, u64)> = Vec::new();
+                for entry in &remote.files {
+                    if entry.size == 0 || entry.size > MAX_BUNDLED_FONT_BYTES {
+                        continue;
+                    }
+                    let norm = entry.path.replace('\\', "/");
+                    let trimmed = norm.trim_start_matches('/');
+                    let Some(rel) = strip_prefix_ascii_ci(trimmed, &layer.prefix) else {
+                        continue;
+                    };
+                    let matched = is_direct_font_under(rel, "fonts/")
+                        || is_direct_font_under(rel, "data/fonts/");
+                    if matched && seen.insert(trimmed.to_ascii_lowercase()) {
+                        layer_fonts.push((trimmed.to_string(), entry.size));
+                    }
+                }
+                layer_fonts.sort_by(|a, b| a.0.cmp(&b.0));
+                ordered.extend(layer_fonts);
+            }
+            let mut base_fonts: Vec<(String, u64)> = Vec::new();
+            for entry in &remote.base_files {
+                if entry.size == 0 || entry.size > MAX_BUNDLED_FONT_BYTES {
+                    continue;
+                }
+                let norm = entry.path.replace('\\', "/");
+                let trimmed = norm.trim_start_matches('/');
+                let matched = is_direct_font_under(trimmed, "fonts/")
+                    || is_direct_font_under(trimmed, "data/fonts/");
+                if matched && seen.insert(trimmed.to_ascii_lowercase()) {
+                    base_fonts.push((trimmed.to_string(), entry.size));
+                }
+            }
+            base_fonts.sort_by(|a, b| a.0.cmp(&b.0));
+            ordered.extend(base_fonts);
+
+            let mut out = Vec::with_capacity(ordered.len());
+            for (rel, size) in ordered {
+                let Ok(len) = usize::try_from(size) else {
+                    continue;
+                };
+                match remote.fs.read_range(&rel, 0, len) {
+                    Ok(bytes) if !bytes.is_empty() => out.push(bytes),
+                    Ok(_) => {}
+                    Err(err) => log::warn!(
+                        target: "yu-font",
+                        "[font] failed to read bundled remote font {rel}: {err}"
+                    ),
+                }
+            }
+            return out;
+        }
+
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for base in [self.root(), self.data_root()] {
+            let Ok(entries) = std::fs::read_dir(base) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let p = entry.path();
+                if p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("fonts"))
+                {
+                    let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                    if !dirs.iter().any(|existing| existing == &canon) {
+                        dirs.push(canon);
+                    }
+                }
+            }
+        }
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for dir in dirs {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !is_font_name(name) {
+                    continue;
+                }
+                let Ok(meta) = p.metadata() else {
+                    continue;
+                };
+                if meta.len() == 0 || meta.len() > MAX_BUNDLED_FONT_BYTES {
+                    continue;
+                }
+                paths.push(p);
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            match std::fs::read(&path) {
+                Ok(bytes) if !bytes.is_empty() => out.push(bytes),
+                Ok(_) => {}
+                Err(err) => log::warn!(
+                    target: "yu-font",
+                    "[font] failed to read bundled font {}: {err}",
+                    path.display()
+                ),
+            }
+        }
+        out
+    }
+
     /// 当前封包负载校验策略。
     pub fn checksum_policy(&self) -> ChecksumPolicy {
         self.checksum_policy
@@ -1877,6 +2018,58 @@ mod tests {
         assert_eq!(
             with_both.read_root_file_ci("sjis_ext.bin").as_deref(),
             Some(b"tunnel-bytes".as_slice())
+        );
+    }
+
+    #[test]
+    fn load_bundled_fonts_reads_local_and_remote_fonts_with_overlay_isolation() {
+        // Local project: loads root/fonts/*.ttf|otf, ignores non-fonts and empty files.
+        let root = temp_root("bundled-fonts-local");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data/ysbin")).unwrap();
+        std::fs::create_dir_all(root.join("fonts")).unwrap();
+        std::fs::write(root.join("fonts/b.otf"), b"font-b").unwrap();
+        std::fs::write(root.join("fonts/a.ttf"), b"font-a").unwrap();
+        std::fs::write(root.join("fonts/empty.ttf"), b"").unwrap();
+        std::fs::write(root.join("fonts/readme.txt"), b"ignore").unwrap();
+
+        let local = Project::discover(&root, None).unwrap();
+        assert_eq!(
+            local.load_bundled_fonts(),
+            vec![b"font-a".to_vec(), b"font-b".to_vec()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Remote project: hides .retrom/ fonts when overlays inactive; layers active overlay first.
+        let mut files_map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        files_map.insert("ysbin/yst00000.ybn".to_string(), b"script".to_vec());
+        files_map.insert("fonts/base.otf".to_string(), b"base-font".to_vec());
+        files_map.insert(
+            ".retrom/patches/cn/fonts/patch.ttf".to_string(),
+            b"overlay-font".to_vec(),
+        );
+        files_map.insert("fonts/note.txt".to_string(), b"ignore".to_vec());
+        let entries: Vec<RemoteFileEntry> = files_map
+            .iter()
+            .map(|(path, bytes)| RemoteFileEntry {
+                path: path.clone(),
+                size: bytes.len() as u64,
+            })
+            .collect();
+        let fs = Arc::new(MemRemoteFs(files_map));
+
+        let base_remote = Project::from_remote_with_overlays(entries.clone(), fs.clone(), &[]).unwrap();
+        assert_eq!(base_remote.load_bundled_fonts(), vec![b"base-font".to_vec()]);
+
+        let ov_remote = Project::from_remote_with_overlays(
+            entries,
+            fs,
+            &[".retrom/patches/cn".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            ov_remote.load_bundled_fonts(),
+            vec![b"overlay-font".to_vec(), b"base-font".to_vec()]
         );
     }
 }

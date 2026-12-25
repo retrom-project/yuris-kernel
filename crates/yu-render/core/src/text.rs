@@ -182,6 +182,11 @@ pub struct TextComposer {
     /// family(ＭＳ ゴシック 等)」两种情况;脚本明确要求其它 family 时照常
     /// 解析,游戏内字体选择因此可以直接生效。
     default_font: Option<String>,
+    /// 简中覆盖率门禁(外部 `RTXTTHK1` `font_priority` 未被 `--font-lock` /
+    /// 补丁字体硬锁时启用):脚本显式请求的 `FONT[NAME=...]`/`FONT[NO=...]`
+    /// 若通过 `FontSource::face_supports_sc`(24 字 `SC_COVERAGE_PROBE`)则
+    /// 保留为主字体,否则路由到宿主默认 CJK 字体(`default_font`)。
+    require_sc_coverage: bool,
     /// `FONTINFO` 清单缓存(CP932,宿主默认名第一项);字体源或默认字体
     /// 变化时失效。
     catalog_cache: Option<Vec<Vec<u8>>>,
@@ -487,6 +492,37 @@ fn font_source_summary(source: &FontSource, elapsed_ms: u128) -> String {
 
 /// `FONT` 字体请求的本地可哈希键。
 ///
+/// 按 CP932 → UTF-8 → GBK 顺序在字体源里匹配脚本请求的 family(优先宿主/游戏注入面)。
+fn find_requested_family(
+    source: &FontSource,
+    bytes: &[u8],
+    cp932_text: &str,
+) -> Option<yu_font::FaceId> {
+    if let Some(face) = source.find_family_prefer(cp932_text, yu_font::FaceOrigin::Embedded) {
+        return Some(face);
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        if utf8 != cp932_text {
+            if let Some(face) = source.find_family_prefer(utf8, yu_font::FaceOrigin::Embedded) {
+                return Some(face);
+            }
+        }
+    }
+    let (gbk_chars, gbk_invalid) = TextCodec::new(Codec::Gbk).decode_lossy(bytes);
+    if gbk_invalid == 0 {
+        let gbk_text: String = gbk_chars.into_iter().collect();
+        if gbk_text != cp932_text {
+            if let Some(face) = source.find_family_prefer(&gbk_text, yu_font::FaceOrigin::Embedded)
+            {
+                return Some(face);
+            }
+        }
+    }
+    None
+}
+
+/// `FONT` 字体请求的本地可哈希键。
+///
 /// [`yu_gfx::TextFontRequest`] 没有派生 `Hash`(本 crate 不改 `yu-gfx`),这里
 /// 按同一语义做一个镜像:解析结果只取决于 `NAME`/`NO`/缺省三态,与原文逐项
 /// 相等。解析缓存的键从「`format!("{request:?}")` 的 `String`」换成本枚举后,
@@ -561,6 +597,7 @@ impl TextComposer {
             source_summary: None,
             force_font: None,
             default_font: None,
+            require_sc_coverage: false,
             catalog_cache: None,
             catalog_faces: None,
             tunnel: None,
@@ -598,6 +635,7 @@ impl TextComposer {
             source_summary: None,
             force_font: None,
             default_font: None,
+            require_sc_coverage: false,
             catalog_cache: None,
             catalog_faces: None,
             tunnel: None,
@@ -664,6 +702,7 @@ impl TextComposer {
             return;
         }
         self.default_font = family;
+        self.sync_preferred_fallback();
         self.invalidate_font_caches(true);
     }
 
@@ -671,6 +710,54 @@ impl TextComposer {
     #[must_use]
     pub fn default_font(&self) -> Option<&str> {
         self.default_font.as_deref()
+    }
+
+    /// 开关简中覆盖率门禁(外部 TextHook `font_priority` 启用且未被强制锁时)。
+    ///
+    /// 开启后,显式 `FONT[NAME=...]`/`FONT[NO=...]` 仅在通过 24 字
+    /// `SC_COVERAGE_PROBE` 时保留为主字体(宿主 CJK 字体仍在回退链首位);
+    /// 未通过则路由到宿主默认 CJK 字体。
+    pub fn set_require_sc_coverage(&mut self, require: bool) {
+        if self.require_sc_coverage == require {
+            return;
+        }
+        self.require_sc_coverage = require;
+        self.invalidate_font_caches(false);
+    }
+
+    /// 当前是否启用简中覆盖率门禁。
+    #[must_use]
+    pub fn require_sc_coverage(&self) -> bool {
+        self.require_sc_coverage
+    }
+
+    /// 解析一个 `FONT[NAME=...]`(或 `None` = 默认字体)最终选中的主 family 名
+    /// (诊断/测试用)。
+    pub fn resolve_font_family(&mut self, name: Option<&[u8]>) -> Option<String> {
+        let key = match name {
+            Some(bytes) if !bytes.is_empty() => FaceKey::Name(bytes.to_vec()),
+            _ => FaceKey::Default,
+        };
+        let (face, _) = self.resolve_face(&key)?;
+        let info = self.renderer.as_ref()?.source().face_info(face).ok()?;
+        info.families
+            .into_iter()
+            .next()
+            .or(Some(info.post_script_name))
+    }
+
+    /// 将宿主默认字体同步为 `FontRenderer` 的优先回退 face:主字体(如游戏自带
+    /// 全简中字体)遇到罕见缺字时先从宿主 CJK 字体补字。
+    fn sync_preferred_fallback(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let preferred = self.default_font.as_deref().and_then(|name| {
+            renderer
+                .source()
+                .find_family_prefer(name, yu_font::FaceOrigin::Embedded)
+        });
+        renderer.set_preferred_fallback(preferred);
     }
 
     /// 宿主默认字体名的 CP932 字节(注入 `FONTINFO[NAME]` 显示用)。
@@ -984,6 +1071,7 @@ impl TextComposer {
                 renderer.set_trace(self.tuning.font_trace);
                 renderer.set_fallback(self.tuning.font_fallback);
                 self.renderer = Some(renderer);
+                self.sync_preferred_fallback();
                 self.failure = None;
                 // 字体身份变了,已解析/已合成的缓存全部失效。
                 self.faces.clear();
@@ -1025,6 +1113,7 @@ impl TextComposer {
                 renderer.set_trace(self.tuning.font_trace);
                 renderer.set_fallback(self.tuning.font_fallback);
                 self.renderer = Some(renderer);
+                self.sync_preferred_fallback();
                 self.failure = None;
                 self.load_ms = Some(started.elapsed().as_millis());
                 true
@@ -1087,6 +1176,7 @@ impl TextComposer {
         let renderer = self.renderer.as_ref()?;
         let source = renderer.source();
         let host_default = self.default_font.clone();
+        let require_sc = self.require_sc_coverage;
         let face = match forced {
             Some(family) => {
                 let hit = source.find_family(&family);
@@ -1125,8 +1215,21 @@ impl TextComposer {
                         self.default_face_for(source, host_default.as_deref())
                             .map(|face| (face, FaceFallback::None))
                     } else {
-                        match source.find_family_prefer(&text, yu_font::FaceOrigin::Embedded) {
-                            Some(face) => Some((face, FaceFallback::None)),
+                        match find_requested_family(source, bytes, &text) {
+                            Some(face) if !require_sc || source.face_supports_sc(face) => {
+                                Some((face, FaceFallback::None))
+                            }
+                            Some(rejected) => {
+                                log::info!(
+                                    target: "yu-font",
+                                    "[font] {} -> sc-coverage-fallback (face lacks SC coverage: {})",
+                                    key.describe(),
+                                    source.describe_face(rejected)
+                                );
+                                self.default_face_for(source, host_default.as_deref())
+                                    .or(Some(rejected))
+                                    .map(|face| (face, FaceFallback::None))
+                            }
                             // 名字查不到(本机未装):引擎按默认 family 回退表
                             // 选第一个已安装 family(`0x403b8e..0x403bdc`),不是错误。
                             None => self
@@ -1141,7 +1244,23 @@ impl TextComposer {
                     } else {
                         // 清单已过滤 CP932 不可编码项;`NO` 必须索引同一张表,
                         // 否则列表显示与按序号选中会错位。
-                        no_face.map(|face| (face, FaceFallback::None))
+                        match no_face {
+                            Some(face) if !require_sc || source.face_supports_sc(face) => {
+                                Some((face, FaceFallback::None))
+                            }
+                            Some(rejected) => {
+                                log::info!(
+                                    target: "yu-font",
+                                    "[font] {} -> sc-coverage-fallback (face lacks SC coverage: {})",
+                                    key.describe(),
+                                    source.describe_face(rejected)
+                                );
+                                self.default_face_for(source, host_default.as_deref())
+                                    .or(Some(rejected))
+                                    .map(|face| (face, FaceFallback::None))
+                            }
+                            None => None,
+                        }
                     }
                 }
                 FaceKey::Default => self
@@ -3041,5 +3160,313 @@ mod image_glyph_tests {
         let out = out.expect("composed");
         let px = &out.texture.rgba[((2 * 8 + 2) * 4)..((2 * 8 + 2) * 4 + 4)];
         assert_eq!(px, [255, 255, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod sc_font_priority_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use yu_font::{FaceOrigin, SC_COVERAGE_PROBE};
+    use yu_gfx::{LayerId, TextDraw, TextStyle};
+
+    fn synthetic_ttf(family: &str, chars: &[char], rect_w: i16) -> Vec<u8> {
+        let unique: Vec<char> = chars
+            .iter()
+            .copied()
+            .filter(|&c| (c as u32) <= 0xFFFF && c != '\0')
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let num_glyphs = (unique.len() + 1) as u16;
+        let x0: i16 = 60;
+        let x1: i16 = x0 + rect_w;
+        let y0: i16 = 40;
+        let y1: i16 = 760;
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[50..52].copy_from_slice(&1i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&880i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-120i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&880i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-120i16).to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let utf16: Vec<u8> = family
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let name = {
+            let entries: Vec<(u16, u16, u16, u16, Vec<u8>)> = vec![
+                (1, 0, 0, 1, family.as_bytes().to_vec()),
+                (1, 0, 0, 6, family.as_bytes().to_vec()),
+                (3, 1, 0x0409, 1, utf16.clone()),
+                (3, 1, 0x0409, 6, utf16),
+            ];
+            let mut t = Vec::new();
+            let count = entries.len() as u16;
+            t.extend_from_slice(&0u16.to_be_bytes());
+            t.extend_from_slice(&count.to_be_bytes());
+            t.extend_from_slice(&(6u16 + count * 12).to_be_bytes());
+            let mut str_buf = Vec::new();
+            for (p, e, l, id, b) in entries {
+                let off = str_buf.len() as u16;
+                str_buf.extend_from_slice(&b);
+                t.extend_from_slice(&p.to_be_bytes());
+                t.extend_from_slice(&e.to_be_bytes());
+                t.extend_from_slice(&l.to_be_bytes());
+                t.extend_from_slice(&id.to_be_bytes());
+                t.extend_from_slice(&(b.len() as u16).to_be_bytes());
+                t.extend_from_slice(&off.to_be_bytes());
+            }
+            t.extend_from_slice(&str_buf);
+            t
+        };
+
+        let mut segs: Vec<(u16, u16, i16)> = Vec::new();
+        let mut i = 0;
+        while i < unique.len() {
+            let start = unique[i] as u16;
+            let gid = (i + 1) as i32;
+            let mut end = start;
+            while i + 1 < unique.len() && (unique[i + 1] as u16) == end.wrapping_add(1) {
+                i += 1;
+                end = unique[i] as u16;
+            }
+            segs.push((start, end, (gid - i32::from(start)) as i16));
+            i += 1;
+        }
+        segs.push((0xFFFF, 0xFFFF, 1));
+        let sc = segs.len() as u16;
+        let mut sub = Vec::new();
+        sub.extend_from_slice(&4u16.to_be_bytes());
+        sub.extend_from_slice(&(16u16 + sc * 8).to_be_bytes());
+        sub.extend_from_slice(&0u16.to_be_bytes());
+        sub.extend_from_slice(&(sc * 2).to_be_bytes());
+        sub.extend_from_slice(&2u16.to_be_bytes());
+        sub.extend_from_slice(&0u16.to_be_bytes());
+        sub.extend_from_slice(&(sc * 2 - 2).to_be_bytes());
+        for &(_, e, _) in &segs {
+            sub.extend_from_slice(&e.to_be_bytes());
+        }
+        sub.extend_from_slice(&0u16.to_be_bytes());
+        for &(s, _, _) in &segs {
+            sub.extend_from_slice(&s.to_be_bytes());
+        }
+        for &(_, _, d) in &segs {
+            sub.extend_from_slice(&d.to_be_bytes());
+        }
+        for _ in &segs {
+            sub.extend_from_slice(&0u16.to_be_bytes());
+        }
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&sub);
+
+        let mut hmtx = Vec::new();
+        for _ in 0..num_glyphs {
+            hmtx.extend_from_slice(&1000u16.to_be_bytes());
+            hmtx.extend_from_slice(&x0.to_be_bytes());
+        }
+
+        let mut rect = Vec::new();
+        rect.extend_from_slice(&1i16.to_be_bytes());
+        rect.extend_from_slice(&x0.to_be_bytes());
+        rect.extend_from_slice(&y0.to_be_bytes());
+        rect.extend_from_slice(&x1.to_be_bytes());
+        rect.extend_from_slice(&y1.to_be_bytes());
+        rect.extend_from_slice(&3u16.to_be_bytes());
+        rect.extend_from_slice(&0u16.to_be_bytes());
+        rect.extend_from_slice(&[0x01; 4]);
+        for dx in [x0, 0, x1 - x0, 0] {
+            rect.extend_from_slice(&dx.to_be_bytes());
+        }
+        for dy in [y0, y1 - y0, 0, -(y1 - y0)] {
+            rect.extend_from_slice(&dy.to_be_bytes());
+        }
+        while rect.len() % 4 != 0 {
+            rect.push(0);
+        }
+        let mut glyf = Vec::new();
+        let mut loca = Vec::new();
+        loca.extend_from_slice(&0u32.to_be_bytes());
+        for _ in 1..num_glyphs {
+            loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+            glyf.extend_from_slice(&rect);
+        }
+        loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"OS/2", os2),
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", name),
+            (*b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| *tag);
+        let n = tables.len() as u16;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&n.to_be_bytes());
+        out.extend_from_slice(&[0u8; 6]);
+        let mut off = 12usize + tables.len() * 16;
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(off as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            off += (data.len() + 3) & !3;
+        }
+        for (_, data) in &tables {
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn require_sc_coverage_preserves_full_sc_and_routes_subset_jp_ascii_to_host_default() {
+        let mut host_chars: Vec<char> = SC_COVERAGE_PROBE.to_vec();
+        host_chars.extend("鱼烧饕你从以前起就有一位未婚妻。".chars());
+        let host = synthetic_ttf("HostCJK", &host_chars, 700);
+
+        let mut full_chars: Vec<char> = SC_COVERAGE_PROBE.to_vec();
+        full_chars.extend("鱼烧".chars());
+        let full_game = synthetic_ttf("GameFullSC", &full_chars, 260);
+
+        let mut subset_chars: Vec<char> = SC_COVERAGE_PROBE
+            .iter()
+            .copied()
+            .filter(|&c| c != '鲷' && c != '邋')
+            .collect();
+        subset_chars.extend("鱼烧".chars());
+        let subset_game = synthetic_ttf("GameSubsetSC", &subset_chars, 260);
+
+        let jp_chars: Vec<char> = "あいうえおアイウエオ日本語".chars().collect();
+        let jp_game = synthetic_ttf("GameJPOnly", &jp_chars, 260);
+
+        let ascii_chars: Vec<char> = (b'A'..=b'Z').map(char::from).collect();
+        let ascii_game = synthetic_ttf("GameAscii", &ascii_chars, 260);
+
+        let source = FontSource::from_bytes_list(
+            &[host, full_game, subset_game, jp_game, ascii_game],
+            FaceOrigin::Embedded,
+        )
+        .expect("isolated multi-font source");
+        let mut tuning = RenderTuning::default();
+        tuning.font_fallback = true;
+        let mut composer = TextComposer::with_source_and_tuning(source, tuning);
+        composer.set_default_font(Some("HostCJK".to_string()));
+        composer.set_require_sc_coverage(true);
+
+        // Full-SC game font is preserved as primary.
+        assert_eq!(
+            composer.resolve_font_family(Some(b"GameFullSC")).as_deref(),
+            Some("GameFullSC")
+        );
+        // Subsetted SC, JP-only, ASCII-only, and unknown fonts all route to HostCJK.
+        for rejected in [
+            b"GameSubsetSC".as_slice(),
+            b"GameJPOnly".as_slice(),
+            b"GameAscii".as_slice(),
+            b"MissingFont".as_slice(),
+        ] {
+            assert_eq!(
+                composer.resolve_font_family(Some(rejected)).as_deref(),
+                Some("HostCJK"),
+                "expected {:?} to route to HostCJK",
+                String::from_utf8_lossy(rejected)
+            );
+        }
+        // Default request routes to HostCJK.
+        assert_eq!(composer.resolve_font_family(None).as_deref(), Some("HostCJK"));
+
+        // FONT[NO=...] also enforces SC coverage gating.
+        let catalog = composer.catalog_cp932();
+        for (idx, name_bytes) in catalog.iter().enumerate() {
+            let name = String::from_utf8_lossy(name_bytes);
+            let (face, _) = composer.resolve_face(&FaceKey::No(idx as i64)).unwrap();
+            let resolved = composer
+                .renderer
+                .as_ref()
+                .unwrap()
+                .source()
+                .face_info(face)
+                .unwrap()
+                .families[0]
+                .clone();
+            if name == "GameFullSC" {
+                assert_eq!(resolved, "GameFullSC");
+            } else {
+                assert_eq!(resolved, "HostCJK", "FONT[NO={idx}] ({name}) must route to HostCJK");
+            }
+        }
+
+        // Rare missing glyph '饕' in GameFullSC falls back to HostCJK cleanly.
+        let mut style = TextStyle::default();
+        style.name = Some(b"GameFullSC".to_vec());
+        style.size_x = 32;
+        style.size_y = 32;
+        let draw = TextDraw {
+            target: LayerId::new(b"T".to_vec()),
+            bytes: "鲷饕".as_bytes().to_vec(),
+            codec: Codec::Utf8,
+            x: 0,
+            y: 0,
+            style,
+            set: 0,
+            bno: None,
+            image: None,
+        };
+        let mut buf = vec![0u8; 96 * 40 * 4];
+        let stats = composer.paint_draws(&mut buf, 96, 40, &[draw]);
+        assert_eq!(stats.glyphs, 2);
+        assert_eq!(stats.missing, 0);
+
+        // Hard force_font overrides everything, even full-SC game font.
+        composer.set_force_font(Some("HostCJK".to_string()));
+        assert_eq!(
+            composer.resolve_font_family(Some(b"GameFullSC")).as_deref(),
+            Some("HostCJK")
+        );
+
+        // Turning off force_font + require_sc_coverage restores normal script selection.
+        composer.set_force_font(None);
+        composer.set_require_sc_coverage(false);
+        assert_eq!(
+            composer.resolve_font_family(Some(b"GameJPOnly")).as_deref(),
+            Some("GameJPOnly")
+        );
     }
 }
