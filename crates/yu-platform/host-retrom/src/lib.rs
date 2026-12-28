@@ -35,9 +35,6 @@ extern "C" {
     #[wasm_bindgen(js_name = yurisReadAt, catch)]
     fn js_read_at(file_id: u32, offset: f64, out: &mut [u8]) -> Result<u32, JsValue>;
 
-    #[wasm_bindgen(js_name = yurisPrefetchRanges)]
-    fn js_prefetch_ranges(file_ids: &[u32], offsets: &[f64], lengths: &[u32]);
-
     #[wasm_bindgen(js_name = yurisSaveWrite)]
     fn js_save_write(path: &str, bytes: &[u8]);
 
@@ -64,9 +61,6 @@ fn js_read_at(_file_id: u32, _offset: f64, _out: &mut [u8]) -> Result<u32, JsVal
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn js_prefetch_ranges(_file_ids: &[u32], _offsets: &[f64], _lengths: &[u32]) {}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn js_save_write(_path: &str, _bytes: &[u8]) {}
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -74,8 +68,6 @@ fn js_save_remove(_path: &str) {}
 
 const MAX_RANGE_CHUNK: usize = 4 * 1024 * 1024;
 const READER_BUF_SIZE: usize = 64 * 1024;
-const PREFETCH_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
-const PREFETCH_LOOKAHEAD_WINDOWS: u64 = 3;
 const SMALL_FILE_CACHE_MAX_FILE: u64 = 8 * 1024 * 1024;
 const SMALL_FILE_CACHE_BUDGET: usize = 32 * 1024 * 1024;
 const SMALL_PROBE_MAX_LEN: usize = 64;
@@ -83,52 +75,39 @@ const RANGE_WINDOW_BYTES: u64 = 512 * 1024;
 const RANGE_WINDOW_MAX_REQ: usize = 256 * 1024;
 const RANGE_WINDOW_BUDGET: usize = 8 * 1024 * 1024;
 
-fn read_remote_exact(file_id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
-    let total_end = offset.saturating_add(out.len() as u64);
-    let mut prefetched_until = if out.len() as u64 > PREFETCH_WINDOW_BYTES {
-        (offset / PREFETCH_WINDOW_BYTES + 1) * PREFETCH_WINDOW_BYTES
-    } else {
-        total_end
-    };
+fn read_exact_chunked<F>(
+    offset: u64,
+    out: &mut [u8],
+    max_chunk: usize,
+    mut read_chunk: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, &mut [u8]) -> Result<usize, String>,
+{
+    let step_cap = max_chunk.max(1);
     let mut done = 0usize;
     while done < out.len() {
         let cur_off = offset + done as u64;
-        // For multi-window reads (> 2 MB, e.g. large CGs), keep up to 3 subsequent
-        // 2 MB windows warming concurrently in content-io while reading the current chunk.
-        let target_end = total_end.min(
-            ((cur_off / PREFETCH_WINDOW_BYTES) + 1 + PREFETCH_LOOKAHEAD_WINDOWS)
-                * PREFETCH_WINDOW_BYTES,
-        );
-        if prefetched_until < target_end {
-            let mut ids = Vec::new();
-            let mut offs = Vec::new();
-            let mut lens = Vec::new();
-            while prefetched_until < target_end {
-                let rem = (total_end - prefetched_until).min(PREFETCH_WINDOW_BYTES) as u32;
-                if rem > 0 {
-                    ids.push(file_id);
-                    offs.push(prefetched_until as f64);
-                    lens.push(rem);
-                }
-                prefetched_until += PREFETCH_WINDOW_BYTES;
-            }
-            if !ids.is_empty() {
-                js_prefetch_ranges(&ids, &offs, &lens);
-            }
-        }
-        let step = (out.len() - done).min(MAX_RANGE_CHUNK);
-        let read = js_read_at(
-            file_id,
-            cur_off as f64,
-            &mut out[done..done + step],
-        )
-        .map_err(|e| format!("{e:?}"))? as usize;
+        let step = (out.len() - done).min(step_cap);
+        let read = read_chunk(cur_off, &mut out[done..done + step])?;
         if read != step {
             return Err(format!("short range read: expected {step}, got {read}"));
         }
         done += read;
     }
     Ok(())
+}
+
+/// Contiguous sequential read over Retrom Content I/O (`SYNC_WORKER` when available,
+/// main-thread SAB fallback otherwise). Relies on Content I/O's own adaptive window
+/// tracker (`256 KiB -> 512 KiB -> 1 MiB -> 2 MiB`) and lookahead prefetch without
+/// issuing 2 MiB-strided 1-byte probes that would fragment or reset sequential streams.
+fn read_remote_exact(file_id: u32, offset: u64, out: &mut [u8]) -> Result<(), String> {
+    read_exact_chunked(offset, out, MAX_RANGE_CHUNK, |cur_off, buf| {
+        js_read_at(file_id, cur_off as f64, buf)
+            .map(|n| n as usize)
+            .map_err(|e| format!("{e:?}"))
+    })
 }
 
 /// Buffered `Read + Seek` adapter backed by synchronous Worker range reads.
@@ -497,34 +476,9 @@ impl RemoteProjectFs for RemoteRangeFs {
         Ok(out)
     }
 
-    fn prefetch_ranges(&self, ranges: &[(&str, u64, usize)]) {
-        if ranges.is_empty() {
-            return;
-        }
-        let mut ids = Vec::with_capacity(ranges.len());
-        let mut offs = Vec::with_capacity(ranges.len());
-        let mut lens = Vec::with_capacity(ranges.len());
-        for &(rel_path, offset, len) in ranges.iter().take(32) {
-            if len == 0 {
-                continue;
-            }
-            let Ok((id, size)) = self.resolve(rel_path) else {
-                continue;
-            };
-            if offset >= size {
-                continue;
-            }
-            let clamped = (size - offset).min(len as u64).min(MAX_RANGE_CHUNK as u64) as u32;
-            if clamped > 0 {
-                ids.push(id);
-                offs.push(offset as f64);
-                lens.push(clamped);
-            }
-        }
-        if !ids.is_empty() {
-            js_prefetch_ranges(&ids, &offs, &lens);
-        }
-    }
+    // Deliberately inherit the default no-op `prefetch_ranges`: Retrom Content I/O
+    // handles sequential window widening and background prefetching directly inside
+    // its worker without 1-byte strided probes that break contiguous streams.
 }
 
 /// Virtual SaveFs overlaying user saves (`SaveStore`) over read-only game `save/` files.
@@ -1764,5 +1718,34 @@ mod tests {
         assert_eq!(opts.font, FontChoice::HostFont(0));
         assert!(opts.font_lock);
         assert_eq!(opts.font_bytes, vec![b"overlay-font".to_vec(), b"cjk-font".to_vec()]);
+    }
+
+    #[test]
+    fn read_exact_chunked_issues_contiguous_chunks_without_strided_probes() {
+        let backing: Vec<u8> = (0..(10 * 1024 * 1024 + 37)).map(|i| (i % 251) as u8).collect();
+        let mut out = vec![0u8; backing.len() - 123];
+        let mut calls = Vec::new();
+        read_exact_chunked(123, &mut out, MAX_RANGE_CHUNK, |off, buf| {
+            calls.push((off, buf.len()));
+            let start = off as usize;
+            buf.copy_from_slice(&backing[start..start + buf.len()]);
+            Ok(buf.len())
+        })
+        .unwrap();
+
+        assert_eq!(out, backing[123..]);
+        assert_eq!(
+            calls,
+            vec![
+                (123, 4 * 1024 * 1024),
+                (123 + 4 * 1024 * 1024, 4 * 1024 * 1024),
+                (123 + 8 * 1024 * 1024, 2 * 1024 * 1024 + 37 - 123),
+            ]
+        );
+        // Strictly contiguous monotonic ranges (no 2 MiB-strided 1-byte island probes).
+        for pair in calls.windows(2) {
+            assert_eq!(pair[0].0 + pair[0].1 as u64, pair[1].0);
+            assert!(pair[0].1 > 1);
+        }
     }
 }

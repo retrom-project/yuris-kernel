@@ -2,6 +2,7 @@ import {test} from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import * as bridge from "./bridge.mjs";
+import {MAX_DIRECT_READ_BYTES, readDirectChunked} from "./direct-read.mjs";
 
 function setupEnv(t, extraOptions = {}) {
   const saved = new Map();
@@ -217,4 +218,109 @@ test("surfaces early worker failure reason cleanly when create rejects", async t
   Object.defineProperty(globalThis, "Worker", {value: OnlyFailWorker, writable: true, configurable: true});
   await assert.rejects(() => bridge.create(env.options), /YURIS_TEXT_HOOK_INVALID: bad magic/);
   assert.equal(env.failures.length, 1);
+});
+
+test("forwards prioritized SYNC_WORKER groups, filters inactive .retrom metadata, and transfers ports", async t => {
+  const opened = [];
+  const ports = [];
+  const env = setupEnv(t, {
+    files: [
+      {path: "readme.txt", sizeBytes: 100},
+      {path: "pac/bn.ypf", sizeBytes: 1000},
+      {path: "pac/cg.ypf", sizeBytes: 50000},
+      {path: "pac/fx.ymv", sizeBytes: 20000},
+      {path: "game.exe", sizeBytes: 4000},
+      {path: ".retrom/launches/cn.json", sizeBytes: 200},
+      {path: ".retrom/patches/inactive/patch.ypf", sizeBytes: 9000},
+      {path: ".retrom/patches/cn/patch.ypf", sizeBytes: 3000},
+      {path: ".retrom/patches/cn/font.ttf", sizeBytes: 8000},
+    ],
+    overlayRoots: [".retrom/patches/cn"],
+    syncClientURL: "blob:sync-client",
+    openSyncGroup: async paths => {
+      opened.push(paths);
+      const port = {closed: false, close() { this.closed = true; }};
+      ports.push(port);
+      return {port, files: paths.map(path => ({path}))};
+    },
+  });
+  const session = await bridge.create(env.options);
+  assert.equal(opened.length, 1);
+  assert.deepEqual(opened[0], [
+    ".retrom/patches/cn/patch.ypf",
+    "pac/cg.ypf",
+    "pac/bn.ypf",
+    ".retrom/patches/cn/font.ttf",
+    "pac/fx.ymv",
+    "game.exe",
+    "readme.txt",
+  ]);
+  const startMsg = env.worker().messages.find(m => m.type === "start");
+  assert.equal(startMsg.syncClientURL, "blob:sync-client");
+  assert.equal(startMsg.syncGroups.length, 1);
+  assert.ok(env.worker().transfers[0].includes(ports[0]));
+  await session.close();
+});
+
+test("closes untransferred SYNC_WORKER ports if startup fails before worker handoff", async t => {
+  const ports = [];
+  const env = setupEnv(t, {
+    files: [{path: "pac/cg.ypf", sizeBytes: 1024}],
+    syncClientURL: "blob:sync-client",
+    openSyncGroup: async paths => {
+      const port = {closed: false, close() { this.closed = true; }};
+      ports.push(port);
+      return {port, files: paths.map(path => ({path}))};
+    },
+  });
+  Object.defineProperty(globalThis, "fetch", {
+    value: async () => new Response(null, {status: 500}),
+    writable: true,
+    configurable: true,
+  });
+  await assert.rejects(() => bridge.create(env.options), /YURIS_FONT_LOAD_FAILED/);
+  assert.equal(ports.length, 1);
+  assert.equal(ports[0].closed, true);
+});
+
+test("ignores legacy prefetch messages and never issues 1-byte strided readFile probes", async t => {
+  const reads = [];
+  const env = setupEnv(t, {
+    files: [{path: "pac/svo.ypf", sizeBytes: 8 * 1024 * 1024}],
+    readFile: async (path, offset, length) => {
+      reads.push({path, offset, length});
+      return new Uint8Array(length);
+    },
+  });
+  const session = await bridge.create(env.options);
+  await env.worker().onmessage({
+    data: {type: "prefetch", ranges: [{file: 0, offset: 2 * 1024 * 1024, length: 4 * 1024 * 1024}]},
+  });
+  assert.equal(reads.length, 0);
+  await session.close();
+});
+
+test("readDirectChunked splits >8 MiB direct sync reads into bounded contiguous chunks", () => {
+  const calls = [];
+  const total = 20 * 1024 * 1024 + 123;
+  const reader = {
+    readInto(fileId, offset, dest) {
+      assert.equal(fileId, "file-0");
+      assert.ok(dest.length <= MAX_DIRECT_READ_BYTES);
+      calls.push({offset, length: dest.length});
+      dest[0] = (offset >> 16) & 0xff;
+      dest[dest.length - 1] = (offset + dest.length - 1) & 0xff;
+      return dest.length;
+    },
+  };
+  const out = new Uint8Array(total);
+  const read = readDirectChunked(reader, "file-0", 1024, out);
+  assert.equal(read, total);
+  assert.deepEqual(calls, [
+    {offset: 1024, length: 8 * 1024 * 1024},
+    {offset: 1024 + 8 * 1024 * 1024, length: 8 * 1024 * 1024},
+    {offset: 1024 + 16 * 1024 * 1024, length: 4 * 1024 * 1024 + 123},
+  ]);
+  assert.equal(out[0], (1024 >> 16) & 0xff);
+  assert.equal(out[total - 1], (1024 + total - 1) & 0xff);
 });
