@@ -4,6 +4,84 @@ import {openAudio} from "./audio.mjs";
 import {showDialog} from "./dialogs.mjs";
 
 export const abi = "yuris-host-v1";
+const SYNC_GROUP_MAX_FILES = 128;
+const SYNC_MAX_GROUPS = 4;
+
+function isRuntimeMetadataPath(path) {
+  const lower = path.replaceAll("\\", "/").toLowerCase();
+  const first = lower.split("/").find(part => part && part !== ".");
+  return first === ".retrom";
+}
+
+function activeOverlayTier(path, overlayPrefixes) {
+  const lower = path.replaceAll("\\", "/").toLowerCase();
+  for (let i = 0; i < overlayPrefixes.length; i++) {
+    if (lower.startsWith(overlayPrefixes[i])) return i;
+  }
+  return -1;
+}
+
+function syncPriority(path, overlayPrefixes) {
+  const lower = path.replaceAll("\\", "/").toLowerCase();
+  const tier = activeOverlayTier(path, overlayPrefixes);
+  if (tier >= 0) {
+    if (lower.endsWith(".ypf")) return 0;
+    return 2;
+  }
+  if (lower.endsWith(".ypf")) return 1;
+  if (
+    lower.endsWith(".ymv") ||
+    lower.endsWith(".exe") ||
+    lower.endsWith(".ybn") ||
+    lower.endsWith(".dat") ||
+    lower.endsWith(".bin")
+  ) {
+    return 3;
+  }
+  return 4;
+}
+
+async function openDirectSyncGroups(options, files, overlayRoots) {
+  if (
+    !options.syncClientURL ||
+    typeof options.openSyncGroup !== "function" ||
+    !Array.isArray(files) ||
+    !files.length
+  ) {
+    return {syncClientURL: undefined, syncGroups: []};
+  }
+  const overlayPrefixes = overlayRoots.map(root => `${root.trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase()}/`);
+  const seen = new Set();
+  const candidates = files
+    .filter(file => {
+      if (!file || !(file.sizeBytes > 0) || seen.has(file.path)) return false;
+      if (isRuntimeMetadataPath(file.path) && activeOverlayTier(file.path, overlayPrefixes) < 0) return false;
+      seen.add(file.path);
+      return true;
+    })
+    .sort((a, b) => {
+      const pa = syncPriority(a.path, overlayPrefixes);
+      const pb = syncPriority(b.path, overlayPrefixes);
+      if (pa !== pb) return pa - pb;
+      return (b.sizeBytes || 0) - (a.sizeBytes || 0);
+    });
+  const syncGroups = [];
+  let syncClientURL = options.syncClientURL;
+  try {
+    for (let offset = 0; offset < candidates.length && syncGroups.length < SYNC_MAX_GROUPS; offset += SYNC_GROUP_MAX_FILES) {
+      const chunk = candidates.slice(offset, offset + SYNC_GROUP_MAX_FILES).map(file => file.path);
+      const group = await options.openSyncGroup(chunk);
+      if (group?.syncClientURL) syncClientURL = group.syncClientURL;
+      syncGroups.push(group);
+    }
+    return {syncClientURL, syncGroups};
+  } catch (error) {
+    for (const group of syncGroups) {
+      try { group?.port?.close?.(); } catch {}
+    }
+    throw error;
+  }
+}
 
 function normalizeTextHook(raw) {
   if (raw == null) return null;
@@ -31,27 +109,8 @@ export async function create(options) {
   let worker, audio, disposeInput, closing;
   let stopped = false, readyState = false, nextId = 0, frames = 0;
   let status = {progress: false, revision: "0", changed: false};
+  let untransferredPorts = [];
   const pending = new Map();
-  const recentPrefetch = new Map();
-  let inFlightPrefetch = 0;
-  const PREFETCH_WINDOW_BYTES = 2 * 1024 * 1024;
-  const PREFETCH_MAX_WINDOWS = 4;
-  const PREFETCH_MAX_IN_FLIGHT = 3;
-  const PREFETCH_DEDUPE_MS = 3000;
-  const PREFETCH_RECENT_CAP = 32;
-  const markWindowWarm = (fileIdx, offset, length, now) => {
-    const end = offset + length;
-    let winIdx = Math.floor(offset / PREFETCH_WINDOW_BYTES);
-    const lastWin = Math.floor(Math.max(offset, end - 1) / PREFETCH_WINDOW_BYTES);
-    while (winIdx <= lastWin) {
-      const key = `${fileIdx}:${winIdx}`;
-      if (!recentPrefetch.has(key) && recentPrefetch.size >= PREFETCH_RECENT_CAP) {
-        recentPrefetch.delete(recentPrefetch.keys().next().value);
-      }
-      recentPrefetch.set(key, now);
-      winIdx += 1;
-    }
-  };
 
   const command = (type, values = {}) => new Promise((resolve, reject) => {
     if (stopped) {
@@ -72,6 +131,10 @@ export async function create(options) {
   const close = () => closing ??= (async () => {
     stopped = true;
     disposeInput?.();
+    for (const port of untransferredPorts) {
+      try { port.close(); } catch {}
+    }
+    untransferredPorts = [];
     Atomics.store(state, 0, -2);
     Atomics.notify(state, 0);
     worker?.terminate();
@@ -98,43 +161,6 @@ export async function create(options) {
         if (message.type === "size") {
           canvas.style.aspectRatio = `${message.width} / ${message.height}`;
           disposeInput?.setSize(message.width, message.height);
-        } else if (message.type === "prefetch") {
-          const now = performance.now();
-          let queued = 0;
-          for (const range of message.ranges || []) {
-            if (queued >= PREFETCH_MAX_WINDOWS || inFlightPrefetch >= PREFETCH_MAX_IN_FLIGHT) break;
-            const file = files[range.file];
-            if (!file || !Number.isSafeInteger(range.offset) || range.offset < 0 ||
-                !Number.isSafeInteger(range.length) || range.length < 1 ||
-                range.offset >= file.sizeBytes) {
-              continue;
-            }
-            const end = Math.min(file.sizeBytes, range.offset + range.length);
-            let pos = range.offset;
-            while (pos < end && queued < PREFETCH_MAX_WINDOWS && inFlightPrefetch < PREFETCH_MAX_IN_FLIGHT) {
-              const winIdx = Math.floor(pos / PREFETCH_WINDOW_BYTES);
-              const key = `${range.file}:${winIdx}`;
-              const last = recentPrefetch.get(key);
-              if (last === undefined || now - last >= PREFETCH_DEDUPE_MS) {
-                if (recentPrefetch.size >= PREFETCH_RECENT_CAP) {
-                  recentPrefetch.delete(recentPrefetch.keys().next().value);
-                }
-                recentPrefetch.set(key, now);
-                queued += 1;
-                inFlightPrefetch += 1;
-                // Reading 1 byte warms the entire aligned 2 MB FetchWindow in content-io's
-                // ByteLRU without allocating multi-MB temporary JS buffers.
-                try {
-                  void Promise.resolve(readFile(file.path, pos, 1))
-                    .catch(() => {})
-                    .finally(() => { inFlightPrefetch = Math.max(0, inFlightPrefetch - 1); });
-                } catch {
-                  inFlightPrefetch = Math.max(0, inFlightPrefetch - 1);
-                }
-              }
-              pos = (winIdx + 1) * PREFETCH_WINDOW_BYTES;
-            }
-          }
         } else if (message.type === "read") {
           try {
             const file = files[message.file];
@@ -143,7 +169,6 @@ export async function create(options) {
                 message.offset + message.length > file.sizeBytes) {
               throw new Error("YURIS_READ_INVALID");
             }
-            markWindowWarm(message.file, message.offset, message.length, performance.now());
             const bytes = await readFile(file.path, message.offset, message.length);
             if (stopped || Atomics.load(state, 0) !== 1) return;
             if (bytes.length !== message.length) throw new Error("YURIS_READ_LENGTH_MISMATCH");
@@ -185,24 +210,38 @@ export async function create(options) {
     });
     void ready.catch(() => {});
 
-    const font = await fetch(options.fontURL).then(response => {
-      if (!response.ok) throw new Error("YURIS_FONT_LOAD_FAILED");
-      return response.arrayBuffer();
-    });
-    audio = await openAudio(options.audioWorkletURL);
-    disposeInput = attachInput(
-      canvas,
-      input => notify("input", {input}),
-      () => audio.resume().catch(failure),
-    );
     const overlayRoots = Array.isArray(options.overlayRoots)
       ? options.overlayRoots.filter(root => typeof root === "string" && root.trim().length > 0)
       : [];
     const overlayFontPath = typeof options.overlayFontPath === "string" && options.overlayFontPath.trim().length > 0
       ? options.overlayFontPath.trim()
       : null;
+    const [font, directSync] = await Promise.all([
+      fetch(options.fontURL).then(response => {
+        if (!response.ok) throw new Error("YURIS_FONT_LOAD_FAILED");
+        return response.arrayBuffer();
+      }),
+      openDirectSyncGroups(options, files, overlayRoots).then(result => {
+        const ports = result.syncGroups.map(group => group?.port).filter(Boolean);
+        if (stopped) {
+          for (const port of ports) {
+            try { port.close(); } catch {}
+          }
+          return {syncClientURL: undefined, syncGroups: []};
+        }
+        untransferredPorts = ports;
+        return result;
+      }),
+    ]);
+    audio = await openAudio(options.audioWorkletURL);
+    disposeInput = attachInput(
+      canvas,
+      input => notify("input", {input}),
+      () => audio.resume().catch(failure),
+    );
     const offscreen = canvas.transferControlToOffscreen();
-    const transfer = [offscreen, font, ...(textHook ? [textHook] : []), audio.port];
+    const transfer = [offscreen, font, ...(textHook ? [textHook] : []), audio.port, ...untransferredPorts];
+    untransferredPorts = [];
     worker.postMessage({
       type: "start",
       files,
@@ -215,6 +254,8 @@ export async function create(options) {
       overlayRoots,
       overlayFontPath,
       textHook,
+      syncClientURL: directSync.syncClientURL,
+      syncGroups: directSync.syncGroups,
       font,
       sampleRate: audio.sampleRate,
       audioPort: audio.port,
