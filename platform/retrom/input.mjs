@@ -1,5 +1,5 @@
 // Retrom additions: GPL-3.0-or-later.
-export function attachInput(canvas, send, gesture) {
+export function attachInput(canvas, send, gesture, inputGate = null) {
   const bindings = [];
   const listen = (target, name, handler, options) => {
     target.addEventListener(name, handler, options);
@@ -22,19 +22,40 @@ export function attachInput(canvas, send, gesture) {
           try {canvas.setPointerCapture(event.pointerId);} catch {}
         }
         gesture();
+        if (inputGate && !inputGate.allowPointerDown(event.button)) {
+          event.preventDefault();
+          return;
+        }
+      } else if (type === "pointerup") {
+        if (inputGate && !inputGate.allowPointerUp(event.button)) {
+          event.preventDefault();
+          return;
+        }
+      } else if (inputGate && !inputGate.allowPointerMove()) {
+        event.preventDefault();
+        return;
       }
-      send({kind: "cursor", x, y});
+      if (type !== "pointerup" || !inputGate?.isBusy()) {
+        send({kind: "cursor", x, y});
+      }
       if (type !== "pointermove") {
         send({kind: "pointer", button: event.button, pressed: type === "pointerdown"});
       }
       event.preventDefault();
     });
   }
-  const release = () => send({kind: "release"});
+  const release = () => {
+    inputGate?.reset();
+    send({kind: "release"});
+  };
   listen(canvas, "pointercancel", release);
   listen(window, "blur", release);
   listen(canvas, "contextmenu", event => event.preventDefault());
   listen(canvas, "wheel", event => {
+    if (inputGate && !inputGate.allowWheel()) {
+      event.preventDefault();
+      return;
+    }
     const [x, y] = point(event);
     send({kind: "cursor", x, y});
     // YU-RIS wheel_button: positive = MOUSE_U (scroll up / backlog), negative = MOUSE_D (scroll down / advance).
@@ -45,7 +66,16 @@ export function attachInput(canvas, send, gesture) {
     listen(window, type, event => {
       if (event.isComposing || event.metaKey || !event.code) return;
       const pressed = type === "keydown";
-      if (pressed) gesture();
+      if (pressed) {
+        gesture();
+        if (inputGate && !inputGate.allowKeyDown(event.code)) {
+          event.preventDefault();
+          return;
+        }
+      } else if (inputGate && !inputGate.allowKeyUp(event.code)) {
+        event.preventDefault();
+        return;
+      }
       send({kind: "key", code: event.code, pressed});
       event.preventDefault();
     });
