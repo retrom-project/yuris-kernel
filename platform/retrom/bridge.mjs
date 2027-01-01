@@ -2,6 +2,7 @@
 import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
 import {showDialog} from "./dialogs.mjs";
+import {createInputGate} from "./io-guard.mjs";
 
 export const abi = "yuris-host-v1";
 const SYNC_GROUP_MAX_FILES = 128;
@@ -234,10 +235,12 @@ export async function create(options) {
       }),
     ]);
     audio = await openAudio(options.audioWorkletURL);
+    const inputGate = createInputGate(state);
     disposeInput = attachInput(
       canvas,
-      input => notify("input", {input}),
+      input => notify("input", {input, ioEpoch: inputGate.epoch()}),
       () => audio.resume().catch(failure),
+      inputGate,
     );
     const offscreen = canvas.transferControlToOffscreen();
     const transfer = [offscreen, font, ...(textHook ? [textHook] : []), audio.port, ...untransferredPorts];
